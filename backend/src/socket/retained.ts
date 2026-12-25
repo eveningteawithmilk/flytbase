@@ -1,11 +1,21 @@
-export class RetainedStore {
-  private byTopic = new Map<string, unknown>();
+export interface RetainedEntry {
+  payload: unknown;
+  /** Server timestamp when this value was first received. */
+  receivedAt: number;
+}
 
-  set(topic: string, payload: unknown): void {
-    this.byTopic.set(topic, payload);
+export class RetainedStore {
+  private byTopic = new Map<string, RetainedEntry>();
+
+  set(topic: string, payload: unknown, receivedAt = Date.now()): void {
+    this.byTopic.set(topic, { payload, receivedAt });
   }
 
   get(topic: string): unknown {
+    return this.byTopic.get(topic)?.payload;
+  }
+
+  getEntry(topic: string): RetainedEntry | undefined {
     return this.byTopic.get(topic);
   }
 

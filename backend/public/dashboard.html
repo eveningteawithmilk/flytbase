@@ -100,6 +100,7 @@
       <button id="f-degrade" data-testid="dash-fault-degrade">Degrade (320x180)</button>
       <button id="f-flicker" data-testid="dash-fault-flicker">Flicker</button>
       <label>every <input id="f-flicker-p" type="number" value="5" min="2" style="width:60px" /> s for <input id="f-flicker-s" type="number" value="30" min="1" style="width:60px" /> s</label>
+      <button id="f-powerloss" class="danger" data-testid="dash-fault-powerloss">Drone power loss</button>
     </div>
     <div class="row" style="margin-top:8px">
       <button id="f-clear" class="danger" data-testid="dash-fault-clear">Clear all faults</button>
@@ -211,6 +212,7 @@
   $('f-stutter').onclick = () => fault('video stutter', { kind: 'video-stutter', deviceId: vdev() });
   $('f-degrade').onclick = () => fault('video degrade', { kind: 'video-degrade', deviceId: vdev() });
   $('f-flicker').onclick = () => fault('video flicker', { kind: 'video-flicker', deviceId: vdev(), value: parseFloat($('f-flicker-p').value) || 5, seconds: secs('f-flicker-s') });
+  $('f-powerloss').onclick = () => fault('drone power loss', { kind: 'drone-power-loss', deviceId: vdev() });
   $('f-clear').onclick = () => act('clear faults', 'DELETE', '/api/control/fault').then(renderFaults);
 
   function renderFaults(r) {

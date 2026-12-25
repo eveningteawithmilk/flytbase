@@ -13,6 +13,75 @@ export const LOCATION_THRESHOLDS = {
   MAX_READING_AGE_MS: 24 * 60 * 60 * 1_000,
 } as const;
 
+export const VIDEO_THRESHOLDS = {
+  /** Tighter freshness window for video frames: 0–2s live, 2–5s delayed, >5s stale. */
+  LIVE_MAX_AGE_MS: 2_000,
+  DELAYED_MAX_AGE_MS: 5_000,
+} as const;
+
+export const BATTERY_THRESHOLDS = {
+  /** Warn early, before the simulator's 20% low-battery alert / auto-return. */
+  LOW_WARNING_PERCENT: 30,
+} as const;
+
+export interface FreshnessThresholds {
+  LIVE_MAX_AGE_MS: number;
+  DELAYED_MAX_AGE_MS: number;
+}
+
+export type FreshnessState = 'live' | 'delayed' | 'stale' | 'disconnected' | 'unavailable';
+
+export function getFreshnessState(input: {
+  receivedAt: number | null | undefined;
+  available: boolean;
+  connected: boolean;
+  nowMs: number;
+  thresholds?: FreshnessThresholds;
+}): FreshnessState {
+  if (!input.available) return 'unavailable';
+  if (!input.connected) return 'disconnected';
+  if (typeof input.receivedAt !== 'number' || !Number.isFinite(input.receivedAt)) return 'unavailable';
+  const t = input.thresholds ?? LOCATION_THRESHOLDS;
+  const ageMs = Math.max(0, input.nowMs - input.receivedAt);
+  if (ageMs <= t.LIVE_MAX_AGE_MS) return 'live';
+  if (ageMs <= t.DELAYED_MAX_AGE_MS) return 'delayed';
+  return 'stale';
+}
+
+export function getVideoFreshnessState(input: {
+  hasSource: boolean;
+  removed?: boolean;
+  viewerConnected: boolean;
+  simulatorConnected: boolean;
+  /** Connecting/reconnecting after a source exists shows disconnected, not unavailable. */
+  connectingOrReconnecting: boolean;
+  lastFrameAtMs: number | null;
+  nowMs: number;
+}): FreshnessState {
+  if (input.removed || !input.hasSource) return 'unavailable';
+  if (!input.viewerConnected || !input.simulatorConnected) return 'disconnected';
+  if (input.connectingOrReconnecting || input.lastFrameAtMs === null) return 'disconnected';
+  return getFreshnessState({
+    receivedAt: input.lastFrameAtMs,
+    available: true,
+    connected: true,
+    nowMs: input.nowMs,
+    thresholds: VIDEO_THRESHOLDS,
+  });
+}
+
+export function getWarningFreshness(input: {
+  droneFreshness: FreshnessState;
+  removed?: boolean;
+}): FreshnessState {
+  if (input.removed) return 'unavailable';
+  return input.droneFreshness;
+}
+
+export function isLowBattery(percent: number | null | undefined): boolean {
+  return typeof percent === 'number' && Number.isFinite(percent) && percent <= BATTERY_THRESHOLDS.LOW_WARNING_PERCENT;
+}
+
 export type LocationDisplayState = 'live' | 'delayed' | 'stale' | 'disconnected' | 'unavailable' | 'left';
 
 export type LocationStatus = 'unknown' | 'available' | 'unavailable';
@@ -119,10 +188,13 @@ export function getLocationState(
   }
   if (!participant.location || participant.locationStatus === 'unavailable') return 'unavailable';
 
-  const ageMs = getLocationAgeMs(participant.location, estimatedServerNowMs);
-  if (ageMs <= LOCATION_THRESHOLDS.LIVE_MAX_AGE_MS) return 'live';
-  if (ageMs <= LOCATION_THRESHOLDS.DELAYED_MAX_AGE_MS) return 'delayed';
-  return 'stale';
+  return getFreshnessState({
+    receivedAt: participant.location.readingServerTime,
+    available: true,
+    connected: true,
+    nowMs: estimatedServerNowMs,
+    thresholds: LOCATION_THRESHOLDS,
+  });
 }
 
 export function formatLocationAge(ageMs: number): string {

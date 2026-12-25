@@ -38,6 +38,7 @@ export class FaultController {
   private delay: (TimedWindow & { ms: number }) | null = null;
   private drop: (TimedWindow & { pct: number }) | null = null;
   private videoFaults = new Map<string, VideoFault>();
+  private powerLoss = new Map<string, VideoFault>();
   private readonly now: () => number;
 
   constructor(private deps: FaultDeps) {
@@ -71,6 +72,13 @@ export class FaultController {
     return Math.random() * 100 < d.pct;
   }
 
+  isDronePoweredOff(deviceId: string): boolean {
+    const f = this.powerLoss.get(deviceId);
+    if (!f) return false;
+    if (f.until !== null && f.until <= this.now()) return false;
+    return true;
+  }
+
   list(): ActiveFault[] {
     const out: ActiveFault[] = [];
     if (this.active(this.refuse)) out.push({ kind: 'socket-refuse', until: this.refuse!.until });
@@ -78,6 +86,9 @@ export class FaultController {
     if (this.active(this.delay)) out.push({ kind: 'socket-delay', until: this.delay!.until, value: this.delay!.ms });
     if (this.active(this.drop)) out.push({ kind: 'socket-drop', until: this.drop!.until, value: this.drop!.pct });
     for (const [deviceId, f] of this.videoFaults) out.push({ kind: f.kind, deviceId, until: f.until, value: f.value });
+    for (const [deviceId, f] of this.powerLoss) {
+      if (f.until === null || f.until > this.now()) out.push({ kind: f.kind, deviceId, until: f.until });
+    }
     return out;
   }
 
@@ -103,6 +114,11 @@ export class FaultController {
         this.simOffline = { until };
         this.deps.kickSimulator();
         break;
+      case 'drone-power-loss': {
+        const ids = req.deviceId ? [req.deviceId] : await this.deps.droneIds();
+        for (const id of ids) await this.applyPowerLoss(id, until);
+        break;
+      }
       case 'video-freeze':
       case 'video-stutter':
       case 'video-degrade':
@@ -168,6 +184,24 @@ export class FaultController {
     await this.deps.video.resume(deviceId);
   }
 
+  private async applyPowerLoss(deviceId: string, until: number | null): Promise<void> {
+    await this.clearPowerLoss(deviceId);
+    const fault: VideoFault = { kind: 'drone-power-loss', until, timers: [] };
+    this.powerLoss.set(deviceId, fault);
+    await this.deps.video.pause(deviceId);
+    if (until !== null) {
+      fault.timers.push(setTimeout(() => void this.clearPowerLoss(deviceId), until - this.now()));
+    }
+  }
+
+  private async clearPowerLoss(deviceId: string): Promise<void> {
+    const f = this.powerLoss.get(deviceId);
+    if (!f) return;
+    for (const t of f.timers) clearTimeout(t);
+    this.powerLoss.delete(deviceId);
+    await this.deps.video.resume(deviceId);
+  }
+
   async clear(kind?: FaultKind, deviceId?: string): Promise<ActiveFault[]> {
     const all = !kind;
     if (all || kind === 'socket-refuse') this.refuse = null;
@@ -176,6 +210,9 @@ export class FaultController {
     if (all || kind === 'socket-drop') this.drop = null;
     for (const [id, f] of [...this.videoFaults]) {
       if ((all || f.kind === kind) && (!deviceId || deviceId === id)) await this.clearVideo(id);
+    }
+    for (const [id] of [...this.powerLoss]) {
+      if ((all || kind === 'drone-power-loss') && (!deviceId || deviceId === id)) await this.clearPowerLoss(id);
     }
     return this.list();
   }

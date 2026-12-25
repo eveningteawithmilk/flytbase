@@ -1,8 +1,14 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import request from 'supertest';
 import { io as ioc, type Socket } from 'socket.io-client';
-import { INCIDENT_EVENTS, getLocationState, topic } from '@cockpit/protocol';
-import type { CreateIncidentResponse, IncidentInfo, JoinIncidentResponse, TimeSyncResponse } from '@cockpit/protocol';
+import { INCIDENT_EVENTS, getFreshnessState, getLocationState, topic } from '@cockpit/protocol';
+import type {
+  CreateIncidentResponse,
+  IncidentInfo,
+  IncidentTelemetryMessage,
+  JoinIncidentResponse,
+  TimeSyncResponse,
+} from '@cockpit/protocol';
 import { createApp } from '../src/app';
 
 const SIM_SECRET = 'sim-secret';
@@ -178,10 +184,16 @@ describe('incidents', () => {
 
     const aliceSocket = await connect({ shareToken, participantToken: aliceJoin.participantToken });
     const batteryTopic = topic('flytbase', 'drone-1', 'battery');
-    const gotBattery = waitForEvent<{ percent: number }>(aliceSocket, batteryTopic);
+    const gotBattery = waitForEvent<IncidentTelemetryMessage>(
+      aliceSocket,
+      INCIDENT_EVENTS.TELEMETRY,
+      (m) => m.topic === batteryTopic,
+    );
     aliceSocket.emit(INCIDENT_EVENTS.SUBSCRIBE, { topic: batteryTopic });
     sim.emit('publish', { topic: batteryTopic, payload: { percent: 88 } });
-    expect(await gotBattery).toEqual({ percent: 88 });
+    const batteryMsg = await gotBattery;
+    expect(batteryMsg.payload).toEqual({ percent: 88 });
+    expect(typeof batteryMsg.receivedAt).toBe('number');
 
     const gotEnded = waitForEvent<{ shareToken: string }>(aliceSocket, INCIDENT_EVENTS.ENDED);
     const gotDisconnect = new Promise<string>((r) => aliceSocket.once('disconnect', r));
@@ -410,5 +422,114 @@ describe('incidents', () => {
     expect(getLocationState(pAfter, afterClose.serverTime, true)).not.toBe('live');
 
     deniedTab.close();
+  });
+
+  it('preserves first receivedAt on replay, logs drone/simulator activity, and supports drone-power-loss fault', async () => {
+    const sim = await connect({ secret: SIM_SECRET }, '/sim');
+    const created = (await request(app.app).post('/api/incidents')).body as CreateIncidentResponse;
+    const { shareToken } = created;
+
+    const joined = (
+      await request(app.app)
+        .post(`/api/incidents/${shareToken}/join`)
+        .send({ name: 'Morgan', clientKey: 'morgan-key' })
+    ).body as JoinIncidentResponse;
+    const viewer = await connect({ shareToken, participantToken: joined.participantToken });
+
+    // Seed an old retained value from 15 seconds ago directly into RetainedStore
+    const oldTopic = topic('flytbase', 'drone-old', 'global_position');
+    const oldReceivedAt = Date.now() - 15_000;
+    app.retained.set(oldTopic, { position: { latitude: 18.5, longitude: 73.8, height: 10, elevation: 0, gps_satellites: 12 } }, oldReceivedAt);
+    const replayed = waitForEvent<IncidentTelemetryMessage>(
+      viewer,
+      INCIDENT_EVENTS.TELEMETRY,
+      (m) => m.topic === oldTopic,
+    );
+    viewer.emit(INCIDENT_EVENTS.SUBSCRIBE, { topic: oldTopic });
+    const replayedMsg = await replayed;
+    expect(replayedMsg.receivedAt).toBe(oldReceivedAt);
+    expect(
+      getFreshnessState({ receivedAt: replayedMsg.receivedAt, available: true, connected: true, nowMs: Date.now() }),
+    ).toBe('stale');
+
+    // Publish initial drone telemetry & flight status transition + alert + meaningful move
+    const posTopic = topic('flytbase', 'drone-1', 'global_position');
+    const statusTopic = topic('flytbase', 'drone-1', 'flight_status');
+    const alertTopic = topic('flytbase', 'drone-1', 'alerts');
+    const otherPosTopic = topic('flytbase', 'drone-2', 'global_position');
+
+    sim.emit('publish', {
+      topic: posTopic,
+      payload: {
+        position: { latitude: 18.5204, longitude: 73.8567, height: 0, elevation: 0, gps_satellites: 15 },
+        speed: { horizontal: 0, vertical: 0 },
+        home_position: { latitude: 18.5204, longitude: 73.8567, distance: 0 },
+        timestamp: Date.now(),
+      },
+    });
+    sim.emit('publish', { topic: statusTopic, payload: { flight_status: 'standby', mode: 'auto', in_air: false, armed: false } });
+    sim.emit('publish', { topic: statusTopic, payload: { flight_status: 'taking_off', mode: 'auto', in_air: true, armed: true } });
+    sim.emit('publish', {
+      topic: alertTopic,
+      payload: { level: 'warning', code: 'WIND', message: 'High wind', timestamp: Date.now() },
+    });
+    await new Promise((r) => setTimeout(r, 80));
+
+    // Apply drone-power-loss fault for drone-1 only
+    await request(app.app).post('/api/control/fault').send({ kind: 'drone-power-loss', deviceId: 'drone-1' });
+    expect(app.faults.isDronePoweredOff('drone-1')).toBe(true);
+    expect(app.faults.isDronePoweredOff('drone-2')).toBe(false);
+
+    const beforeLoss = app.retained.getEntry(posTopic)!.receivedAt;
+    viewer.emit(INCIDENT_EVENTS.SUBSCRIBE, { topic: posTopic });
+    viewer.emit(INCIDENT_EVENTS.SUBSCRIBE, { topic: otherPosTopic });
+
+    // Attempt to publish for drone-1 (must be silently dropped) and drone-2 (must still flow)
+    const gotOther = waitForEvent<IncidentTelemetryMessage>(
+      viewer,
+      INCIDENT_EVENTS.TELEMETRY,
+      (m) => m.topic === otherPosTopic,
+    );
+    sim.emit('publish', {
+      topic: posTopic,
+      payload: {
+        position: { latitude: 18.53, longitude: 73.86, height: 30, elevation: 0, gps_satellites: 15 },
+        speed: { horizontal: 10, vertical: 0 },
+        home_position: { latitude: 18.5204, longitude: 73.8567, distance: 1000 },
+        timestamp: Date.now(),
+      },
+    });
+    sim.emit('publish', {
+      topic: otherPosTopic,
+      payload: {
+        position: { latitude: 18.521, longitude: 73.857, height: 15, elevation: 0, gps_satellites: 16 },
+        speed: { horizontal: 5, vertical: 0 },
+        home_position: { latitude: 18.521, longitude: 73.857, distance: 0 },
+        timestamp: Date.now(),
+      },
+    });
+    await gotOther;
+
+    // drone-1's retained receivedAt must NOT have been updated
+    expect(app.retained.getEntry(posTopic)!.receivedAt).toBe(beforeLoss);
+
+    await request(app.app).delete('/api/control/fault');
+    expect(app.faults.isDronePoweredOff('drone-1')).toBe(false);
+
+    // Check event log contains drone_position, drone_status, drone_alert
+    const info = (await request(app.app).get(`/api/incidents/${shareToken}`)).body.incident as IncidentInfo;
+    expect(info.simulatorConnected).toBe(true);
+    expect(info.events.some((e) => e.type === 'drone_position' && e.deviceId === 'drone-1')).toBe(true);
+    expect(info.events.some((e) => e.type === 'drone_status' && e.deviceId === 'drone-1')).toBe(true);
+    expect(info.events.some((e) => e.type === 'drone_alert' && e.deviceId === 'drone-1')).toBe(true);
+
+    // Simulator disconnect updates simulatorConnected immediately and logs simulator_status
+    const simOff = waitForEvent<IncidentInfo>(viewer, INCIDENT_EVENTS.STATE, (s) => s.simulatorConnected === false);
+    sim.close();
+    const afterSimOff = await simOff;
+    expect(afterSimOff.simulatorConnected).toBe(false);
+    expect(afterSimOff.events.some((e) => e.type === 'simulator_status' && e.reason === 'disconnected')).toBe(true);
+
+    viewer.close();
   });
 });

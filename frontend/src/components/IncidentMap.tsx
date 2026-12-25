@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import * as Cesium from 'cesium';
 import 'cesium/Build/Cesium/Widgets/widgets.css';
 import { formatLocationAge } from '@cockpit/protocol';
-import type { LocationDisplayState } from '@cockpit/protocol';
+import type { FreshnessState, LocationDisplayState } from '@cockpit/protocol';
 import { config, type MapTiles } from '../config';
 
 export interface IncidentMapMarker {
@@ -14,9 +14,20 @@ export interface IncidentMapMarker {
   ageMs: number;
 }
 
+export interface IncidentMapDrone {
+  droneId: string;
+  name: string;
+  latitude: number;
+  longitude: number;
+  flightStatus: string;
+  state: FreshnessState;
+  ageMs: number;
+}
+
 declare global {
   interface Window {
     __INCIDENT_MAP_DEBUG__?: () => IncidentMapMarker[];
+    __INCIDENT_MAP_DRONES_DEBUG__?: () => IncidentMapDrone[];
   }
 }
 
@@ -27,6 +38,14 @@ const STATE_COLORS: Record<LocationDisplayState, string> = {
   disconnected: '#f8473a',
   unavailable: '#8a8a93',
   left: '#6c6c73',
+};
+
+const DRONE_COLORS: Record<FreshnessState, string> = {
+  live: '#6d8ad3',
+  delayed: '#fdb022',
+  stale: '#f16722',
+  disconnected: '#f8473a',
+  unavailable: '#8a8a93',
 };
 
 function createImageryProvider(kind: MapTiles): Cesium.UrlTemplateImageryProvider {
@@ -60,13 +79,16 @@ function tuneScene(viewer: Cesium.Viewer): void {
   ctrl.enableLook = false;
 }
 
-function fitCameraToMarkers(viewer: Cesium.Viewer, markers: IncidentMapMarker[]): void {
-  if (viewer.isDestroyed() || markers.length === 0) return;
+function fitCameraToPoints(
+  viewer: Cesium.Viewer,
+  points: Array<{ latitude: number; longitude: number }>,
+): void {
+  if (viewer.isDestroyed() || points.length === 0) return;
 
-  if (markers.length === 1) {
-    const m = markers[0];
+  if (points.length === 1) {
+    const p = points[0];
     viewer.camera.setView({
-      destination: Cesium.Cartesian3.fromDegrees(m.longitude, m.latitude, 1500),
+      destination: Cesium.Cartesian3.fromDegrees(p.longitude, p.latitude, 1500),
       orientation: { heading: 0, pitch: -Cesium.Math.PI_OVER_TWO, roll: 0 },
     });
     viewer.scene.requestRender();
@@ -77,11 +99,11 @@ function fitCameraToMarkers(viewer: Cesium.Viewer, markers: IncidentMapMarker[])
   let east = -Infinity;
   let south = Infinity;
   let north = -Infinity;
-  for (const m of markers) {
-    west = Math.min(west, m.longitude);
-    east = Math.max(east, m.longitude);
-    south = Math.min(south, m.latitude);
-    north = Math.max(north, m.latitude);
+  for (const p of points) {
+    west = Math.min(west, p.longitude);
+    east = Math.max(east, p.longitude);
+    south = Math.min(south, p.latitude);
+    north = Math.max(north, p.latitude);
   }
   const padLon = Math.max(0.002, (east - west) * 0.35);
   const padLat = Math.max(0.002, (north - south) * 0.35);
@@ -92,20 +114,30 @@ function fitCameraToMarkers(viewer: Cesium.Viewer, markers: IncidentMapMarker[])
   viewer.scene.requestRender();
 }
 
-export function IncidentMap({ markers }: { markers: IncidentMapMarker[] }) {
+export function IncidentMap({
+  markers,
+  drones = [],
+}: {
+  markers: IncidentMapMarker[];
+  drones?: IncidentMapDrone[];
+}) {
   const containerRef = useRef<HTMLDivElement>(null);
   const viewerRef = useRef<Cesium.Viewer | null>(null);
   const entitiesRef = useRef<Map<string, Cesium.Entity>>(new Map());
   const markersRef = useRef<IncidentMapMarker[]>(markers);
+  const dronesRef = useRef<IncidentMapDrone[]>(drones);
   const fittedIdsKeyRef = useRef<string>('');
   const [mapError, setMapError] = useState<string | null>(null);
 
   markersRef.current = markers;
+  dronesRef.current = drones;
 
   useEffect(() => {
     window.__INCIDENT_MAP_DEBUG__ = () => markersRef.current.map((m) => ({ ...m }));
+    window.__INCIDENT_MAP_DRONES_DEBUG__ = () => dronesRef.current.map((d) => ({ ...d }));
     return () => {
       delete window.__INCIDENT_MAP_DEBUG__;
+      delete window.__INCIDENT_MAP_DRONES_DEBUG__;
     };
   }, []);
 
@@ -189,31 +221,35 @@ export function IncidentMap({ markers }: { markers: IncidentMapMarker[] }) {
     const map = entitiesRef.current;
     const seen = new Set<string>();
 
-    for (const m of markers) {
-      seen.add(m.participantId);
-      const color = Cesium.Color.fromCssColorString(STATE_COLORS[m.state] ?? '#8a8a93');
-      const alpha = m.state === 'stale' ? 0.65 : m.state === 'disconnected' ? 0.55 : 1;
-      const position = Cesium.Cartesian3.fromDegrees(m.longitude, m.latitude, 0);
-      const labelText = `${m.name} · ${m.state} · ${formatLocationAge(m.ageMs)}`;
-
-      const existing = map.get(m.participantId);
+    const upsert = (
+      key: string,
+      lat: number,
+      lng: number,
+      colorHex: string,
+      alpha: number,
+      pixelSize: number,
+      labelText: string,
+      outlineHex: string,
+    ) => {
+      seen.add(key);
+      const color = Cesium.Color.fromCssColorString(colorHex);
+      const position = Cesium.Cartesian3.fromDegrees(lng, lat, 0);
+      const existing = map.get(key);
       if (existing) {
         existing.position = new Cesium.ConstantPositionProperty(position);
-        if (existing.point) {
-          existing.point.color = new Cesium.ConstantProperty(color.withAlpha(alpha));
-        }
+        if (existing.point) existing.point.color = new Cesium.ConstantProperty(color.withAlpha(alpha));
         if (existing.label) {
           existing.label.text = new Cesium.ConstantProperty(labelText);
           existing.label.fillColor = new Cesium.ConstantProperty(color);
         }
       } else {
         const entity = viewer.entities.add({
-          id: `participant-${m.participantId}`,
+          id: key,
           position,
           point: {
-            pixelSize: 12,
+            pixelSize,
             color: color.withAlpha(alpha),
-            outlineColor: Cesium.Color.WHITE,
+            outlineColor: Cesium.Color.fromCssColorString(outlineHex),
             outlineWidth: 2,
             disableDepthTestDistance: Number.POSITIVE_INFINITY,
           },
@@ -228,8 +264,34 @@ export function IncidentMap({ markers }: { markers: IncidentMapMarker[] }) {
             disableDepthTestDistance: Number.POSITIVE_INFINITY,
           },
         });
-        map.set(m.participantId, entity);
+        map.set(key, entity);
       }
+    };
+
+    for (const m of markers) {
+      upsert(
+        `participant-${m.participantId}`,
+        m.latitude,
+        m.longitude,
+        STATE_COLORS[m.state] ?? '#8a8a93',
+        m.state === 'stale' ? 0.65 : m.state === 'disconnected' ? 0.55 : 1,
+        12,
+        `${m.name} · ${m.state} · ${formatLocationAge(m.ageMs)}`,
+        '#ffffff',
+      );
+    }
+
+    for (const d of drones) {
+      upsert(
+        `drone-${d.droneId}`,
+        d.latitude,
+        d.longitude,
+        DRONE_COLORS[d.state] ?? '#8a8a93',
+        d.state === 'stale' ? 0.65 : d.state === 'disconnected' ? 0.55 : 1,
+        14,
+        `${d.name} · ${d.flightStatus} · ${d.state} · ${formatLocationAge(d.ageMs)}`,
+        '#92a7de',
+      );
     }
 
     for (const [id, entity] of map.entries()) {
@@ -239,33 +301,35 @@ export function IncidentMap({ markers }: { markers: IncidentMapMarker[] }) {
       }
     }
 
-    // Re-fit the camera only when the set of participant IDs with locations changes,
-    // so new participants are never stuck off-screen while manual panning is preserved.
-    const idsKey = markers
-      .map((m) => m.participantId)
+    const idsKey = [
+      ...markers.map((m) => `p:${m.participantId}`),
+      ...drones.map((d) => `d:${d.droneId}`),
+    ]
       .sort()
       .join(',');
     if (idsKey && idsKey !== fittedIdsKeyRef.current) {
       fittedIdsKeyRef.current = idsKey;
-      fitCameraToMarkers(viewer, markers);
+      fitCameraToPoints(viewer, [...markers, ...drones]);
     } else {
       viewer.scene.requestRender();
     }
-  }, [markers]);
+  }, [markers, drones]);
 
   const handleFitAll = useCallback(() => {
     const viewer = viewerRef.current;
-    if (viewer) fitCameraToMarkers(viewer, markersRef.current);
+    if (viewer) fitCameraToPoints(viewer, [...markersRef.current, ...dronesRef.current]);
   }, []);
+
+  const hasPoints = markers.length > 0 || drones.length > 0;
 
   return (
     <div className="incident-map-wrap">
       <div ref={containerRef} className="incident-map-canvas" />
       {mapError && <div className="incident-map-error">{mapError}</div>}
-      {!mapError && markers.length === 0 && (
-        <div className="incident-map-empty muted">No participant locations yet</div>
+      {!mapError && !hasPoints && (
+        <div className="incident-map-empty muted">No participant or drone locations yet</div>
       )}
-      {markers.length > 0 && (
+      {hasPoints && (
         <button type="button" className="btn btn-small incident-map-fit" onClick={handleFitAll}>
           Fit all
         </button>
@@ -280,6 +344,20 @@ export function IncidentMap({ markers }: { markers: IncidentMapMarker[] }) {
             data-lng={String(m.longitude)}
             data-state={m.state}
             data-age-ms={String(Math.round(m.ageMs))}
+          />
+        ))}
+      </div>
+      <div className="sr-only" data-testid="incident-map-drones" aria-hidden="true">
+        {drones.map((d) => (
+          <div
+            key={d.droneId}
+            data-testid={`map-drone-${d.droneId}`}
+            data-name={d.name}
+            data-lat={String(d.latitude)}
+            data-lng={String(d.longitude)}
+            data-state={d.state}
+            data-flight-status={d.flightStatus}
+            data-age-ms={String(Math.round(d.ageMs))}
           />
         ))}
       </div>

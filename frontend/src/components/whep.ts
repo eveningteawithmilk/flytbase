@@ -49,18 +49,34 @@ async function openSession(url: string, video: HTMLVideoElement, onPlaying: () =
  * forever, until the returned cleanup runs. That is what makes video faults
  * injected from the dashboard recover on their own.
  */
-export function playWhep(url: string, video: HTMLVideoElement, onState: (s: WhepState) => void): () => void {
+export function playWhep(
+  url: string,
+  video: HTMLVideoElement,
+  onState: (s: WhepState) => void,
+  onFrame?: (atMs: number) => void,
+): () => void {
   let pc: RTCPeerConnection | null = null;
   let cancelled = false;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
   let stallTimer: ReturnType<typeof setInterval> | null = null;
+  let vfcHandle: number | null = null;
   let lastTime = -1;
   let lastProgress = Date.now();
   let first = true;
 
-  const closePc = () => {
+  const stopFrameWatch = () => {
     if (stallTimer) clearInterval(stallTimer);
     stallTimer = null;
+    if (vfcHandle !== null && 'cancelVideoFrameCallback' in video) {
+      (video as HTMLVideoElement & { cancelVideoFrameCallback: (id: number) => void }).cancelVideoFrameCallback(
+        vfcHandle,
+      );
+    }
+    vfcHandle = null;
+  };
+
+  const closePc = () => {
+    stopFrameWatch();
     pc?.close();
     pc = null;
   };
@@ -76,12 +92,30 @@ export function playWhep(url: string, video: HTMLVideoElement, onState: (s: Whep
   };
 
   const watchStall = () => {
+    stopFrameWatch();
     lastTime = -1;
     lastProgress = Date.now();
+
+    if (onFrame && 'requestVideoFrameCallback' in video) {
+      const rvfc = (
+        video as HTMLVideoElement & {
+          requestVideoFrameCallback: (cb: () => void) => number;
+        }
+      ).requestVideoFrameCallback.bind(video);
+      const tickFrame = () => {
+        if (cancelled) return;
+        lastProgress = Date.now();
+        onFrame(lastProgress);
+        vfcHandle = rvfc(tickFrame);
+      };
+      vfcHandle = rvfc(tickFrame);
+    }
+
     stallTimer = setInterval(() => {
       if (video.currentTime !== lastTime) {
         lastTime = video.currentTime;
         lastProgress = Date.now();
+        if (onFrame && !('requestVideoFrameCallback' in video)) onFrame(lastProgress);
       } else if (Date.now() - lastProgress > STALL_MS) {
         scheduleRetry();
       }

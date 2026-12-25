@@ -1,10 +1,15 @@
 import type { Server as HttpServer } from 'node:http';
 import { Server } from 'socket.io';
-import { CLIENT_EVENTS, INCIDENT_EVENTS, SIM_EVENTS } from '@cockpit/protocol';
+import { CLIENT_EVENTS, INCIDENT_EVENTS, SIM_EVENTS, isLowBattery, movedMeaningfully, parseTopic } from '@cockpit/protocol';
 import type {
+  AlertPayload,
+  BatteryPayload,
   Command,
   CommandAck,
+  FlightStatusPayload,
+  GlobalPositionPayload,
   IncidentInfo,
+  IncidentTelemetryMessage,
   LocationUnavailablePayload,
   LocationUpdatePayload,
   PublishMessage,
@@ -45,14 +50,102 @@ export function attachSocket(httpServer: HttpServer, deps: SocketDeps): SocketHu
   const incidentNs = io.of('/incident');
 
   const faults = () => deps.faults?.();
+  const lastDroneStatus = new Map<string, string>();
+  const lastDronePosition = new Map<string, { latitude: number; longitude: number }>();
+  const lowBatteryWarned = new Set<string>();
+
+  const emitIncidentUpdates = (updates: Array<{ shareToken: string; incident: IncidentInfo }>) => {
+    for (const u of updates) {
+      incidentNs.to(incidentRoom(u.shareToken)).emit(INCIDENT_EVENTS.STATE, u.incident);
+    }
+  };
+
+  const trackDroneActivity = (msg: PublishMessage, receivedAt: number) => {
+    const parsed = parseTopic(msg.topic);
+    if (!parsed) return;
+    const { deviceId, attribute } = parsed;
+
+    if (attribute === 'flight_status') {
+      const p = msg.payload as Partial<FlightStatusPayload> | null;
+      if (p && typeof p.flight_status === 'string') {
+        const prev = lastDroneStatus.get(deviceId);
+        if (prev !== p.flight_status) {
+          lastDroneStatus.set(deviceId, p.flight_status);
+          if (prev !== undefined) {
+            emitIncidentUpdates(
+              deps.incidents.recordSystemEvent(
+                'drone_status',
+                {
+                  deviceId,
+                  message: `${prev} → ${p.flight_status}`,
+                  location: lastDronePosition.get(deviceId),
+                },
+                receivedAt,
+              ),
+            );
+          }
+        }
+      }
+    } else if (attribute === 'global_position') {
+      const p = msg.payload as Partial<GlobalPositionPayload> | null;
+      const lat = p?.position?.latitude;
+      const lng = p?.position?.longitude;
+      if (typeof lat === 'number' && typeof lng === 'number' && Number.isFinite(lat) && Number.isFinite(lng)) {
+        const prev = lastDronePosition.get(deviceId);
+        const next = { latitude: lat, longitude: lng };
+        if (movedMeaningfully(prev, next)) {
+          lastDronePosition.set(deviceId, next);
+          emitIncidentUpdates(
+            deps.incidents.recordSystemEvent('drone_position', { deviceId, location: next }, receivedAt),
+          );
+        }
+      }
+    } else if (attribute === 'alerts') {
+      const p = msg.payload as Partial<AlertPayload> | null;
+      if (p && typeof p.message === 'string') {
+        emitIncidentUpdates(
+          deps.incidents.recordSystemEvent(
+            'drone_alert',
+            { deviceId, reason: p.level ?? 'warning', message: p.message },
+            receivedAt,
+          ),
+        );
+      }
+    } else if (attribute === 'battery') {
+      const p = msg.payload as Partial<BatteryPayload> | null;
+      if (typeof p?.percent === 'number' && Number.isFinite(p.percent)) {
+        if (isLowBattery(p.percent) && !lowBatteryWarned.has(deviceId)) {
+          lowBatteryWarned.add(deviceId);
+          emitIncidentUpdates(
+            deps.incidents.recordSystemEvent(
+              'drone_alert',
+              {
+                deviceId,
+                reason: 'low_battery_early',
+                message: `Low battery (${Math.round(p.percent)}%)`,
+              },
+              receivedAt,
+            ),
+          );
+        } else if (!isLowBattery(p.percent)) {
+          lowBatteryWarned.delete(deviceId);
+        }
+      }
+    }
+  };
 
   const publish = (msg: PublishMessage) => {
     const f = faults();
+    const parsed = parseTopic(msg.topic);
+    if (parsed && f?.isDronePoweredOff(parsed.deviceId)) return;
     if (f?.shouldDrop(msg.topic)) return;
-    if (!msg.topic.endsWith('/alerts')) deps.retained.set(msg.topic, msg.payload);
+    const receivedAt = Date.now();
+    if (!msg.topic.endsWith('/alerts')) deps.retained.set(msg.topic, msg.payload, receivedAt);
+    trackDroneActivity(msg, receivedAt);
+    const envelope: IncidentTelemetryMessage = { topic: msg.topic, payload: msg.payload, receivedAt };
     const emit = () => {
       io.of('/').to(msg.topic).emit(msg.topic, msg.payload);
-      incidentNs.to(msg.topic).emit(msg.topic, msg.payload);
+      incidentNs.to(msg.topic).emit(INCIDENT_EVENTS.TELEMETRY, envelope);
     };
     const delay = f?.delayFor() ?? 0;
     if (delay > 0) setTimeout(emit, delay);
@@ -118,8 +211,11 @@ export function attachSocket(httpServer: HttpServer, deps: SocketDeps): SocketHu
         return;
       }
       socket.join(topic);
-      const last = deps.retained.get(topic);
-      if (last !== undefined) socket.emit(topic, last);
+      const entry = deps.retained.getEntry(topic);
+      if (entry !== undefined) {
+        const envelope: IncidentTelemetryMessage = { topic, payload: entry.payload, receivedAt: entry.receivedAt };
+        socket.emit(INCIDENT_EVENTS.TELEMETRY, envelope);
+      }
     });
 
     socket.on(INCIDENT_EVENTS.UNSUBSCRIBE, ({ topic }: { topic: string }) => {
@@ -182,10 +278,15 @@ export function attachSocket(httpServer: HttpServer, deps: SocketDeps): SocketHu
   });
   sim.on('connection', (socket) => {
     deps.onSimStatus(true);
+    emitIncidentUpdates(deps.incidents.setSimulatorConnected(true));
     socket.on(SIM_EVENTS.PUBLISH, (msg: PublishMessage) => {
       if (msg && typeof msg.topic === 'string') publish(msg);
     });
-    socket.on('disconnect', () => deps.onSimStatus(sim.sockets.size > 0));
+    socket.on('disconnect', () => {
+      const connected = sim.sockets.size > 0;
+      deps.onSimStatus(connected);
+      emitIncidentUpdates(deps.incidents.setSimulatorConnected(connected));
+    });
   });
 
   return {

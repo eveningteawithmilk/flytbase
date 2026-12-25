@@ -194,6 +194,13 @@ h2 { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacin
 .incident-map-empty { position: absolute; inset: 0; display: grid; place-items: center; pointer-events: none; font-size: 12px; }
 .incident-map-error { position: absolute; left: 8px; right: 8px; top: 8px; padding: 8px 10px; border-radius: 6px; background: rgba(17, 17, 19, 0.92); border: 1px solid var(--error-30); color: var(--error-50); font-size: 12px; z-index: 4; }
 .incident-map-fit { position: absolute; right: 8px; bottom: 8px; z-index: 4; background: rgba(30, 30, 32, 0.9); }
+.incident-drone-sections { display: flex; flex-direction: column; gap: 10px; }
+.incident-section { border-top: 1px solid var(--outline-primary); padding-top: 8px; }
+.incident-section h3 { margin: 0 0 6px; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: var(--text-2); }
+.incident-telemetry-dense { grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); }
+.incident-empty-text { margin: 0; font-size: 12px; }
+.incident-warn-unverified { margin: 0; font-size: 12px; color: var(--caution-30); }
+.incident-low-battery { padding: 8px 10px; border-radius: 6px; background: var(--warning-container); border: 1px solid var(--warning-30); color: var(--warning-30); font-size: 12px; font-weight: 600; }
 .incident-check { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-2); text-transform: none; letter-spacing: 0; }
 .incident-fake-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 8px; }
 .incident-fake-actions { display: flex; gap: 6px; flex-wrap: wrap; }

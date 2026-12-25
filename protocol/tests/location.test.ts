@@ -1,12 +1,18 @@
 import { describe, expect, it } from 'vitest';
 import {
+  BATTERY_THRESHOLDS,
   LOCATION_THRESHOLDS,
+  VIDEO_THRESHOLDS,
   createClockSyncState,
   distanceMeters,
   estimateServerNow,
   formatLocationAge,
+  getFreshnessState,
   getLocationAgeMs,
   getLocationState,
+  getVideoFreshnessState,
+  getWarningFreshness,
+  isLowBattery,
   movedMeaningfully,
   updateClockSync,
 } from '../src/location';
@@ -121,5 +127,91 @@ describe('location thresholds and states', () => {
     expect(movedMeaningfully(null, a)).toBe(true);
     expect(formatLocationAge(7_200)).toBe('7s ago');
     expect(formatLocationAge(65_000)).toBe('1m 5s ago');
+  });
+
+  it('uses tighter video thresholds (2s live, 5s delayed) and disconnected while reconnecting', () => {
+    const now = 50_000;
+    expect(
+      getVideoFreshnessState({
+        hasSource: false,
+        viewerConnected: true,
+        simulatorConnected: true,
+        connectingOrReconnecting: false,
+        lastFrameAtMs: null,
+        nowMs: now,
+      }),
+    ).toBe('unavailable');
+
+    expect(
+      getVideoFreshnessState({
+        hasSource: true,
+        viewerConnected: true,
+        simulatorConnected: true,
+        connectingOrReconnecting: true,
+        lastFrameAtMs: null,
+        nowMs: now,
+      }),
+    ).toBe('disconnected');
+
+    expect(
+      getVideoFreshnessState({
+        hasSource: true,
+        viewerConnected: true,
+        simulatorConnected: true,
+        connectingOrReconnecting: false,
+        lastFrameAtMs: now - VIDEO_THRESHOLDS.LIVE_MAX_AGE_MS,
+        nowMs: now,
+      }),
+    ).toBe('live');
+
+    expect(
+      getVideoFreshnessState({
+        hasSource: true,
+        viewerConnected: true,
+        simulatorConnected: true,
+        connectingOrReconnecting: false,
+        lastFrameAtMs: now - (VIDEO_THRESHOLDS.LIVE_MAX_AGE_MS + 1),
+        nowMs: now,
+      }),
+    ).toBe('delayed');
+
+    expect(
+      getVideoFreshnessState({
+        hasSource: true,
+        viewerConnected: true,
+        simulatorConnected: true,
+        connectingOrReconnecting: false,
+        lastFrameAtMs: now - (VIDEO_THRESHOLDS.DELAYED_MAX_AGE_MS + 1),
+        nowMs: now,
+      }),
+    ).toBe('stale');
+
+    expect(
+      getVideoFreshnessState({
+        hasSource: true,
+        removed: true,
+        viewerConnected: true,
+        simulatorConnected: true,
+        connectingOrReconnecting: false,
+        lastFrameAtMs: now,
+        nowMs: now,
+      }),
+    ).toBe('unavailable');
+  });
+
+  it('follows drone connection for warnings, checks simulator/removed state, and flags early low battery', () => {
+    const now = 100_000;
+    expect(getFreshnessState({ receivedAt: now, available: true, connected: false, nowMs: now })).toBe('disconnected');
+    expect(getFreshnessState({ receivedAt: now, available: false, connected: true, nowMs: now })).toBe('unavailable');
+
+    expect(getWarningFreshness({ droneFreshness: 'live' })).toBe('live');
+    expect(getWarningFreshness({ droneFreshness: 'delayed' })).toBe('delayed');
+    expect(getWarningFreshness({ droneFreshness: 'disconnected' })).toBe('disconnected');
+    expect(getWarningFreshness({ droneFreshness: 'live', removed: true })).toBe('unavailable');
+
+    expect(isLowBattery(BATTERY_THRESHOLDS.LOW_WARNING_PERCENT + 1)).toBe(false);
+    expect(isLowBattery(BATTERY_THRESHOLDS.LOW_WARNING_PERCENT)).toBe(true);
+    expect(isLowBattery(20)).toBe(true);
+    expect(isLowBattery(undefined)).toBe(false);
   });
 });

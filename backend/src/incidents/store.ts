@@ -68,6 +68,31 @@ export type IncidentResult<T> = { ok: true } & T | { ok: false; reason: Incident
 
 export class IncidentStore {
   private incidents = new Map<string, IncidentRecord>();
+  private simulatorConnected = false;
+
+  setSimulatorConnected(connected: boolean, now = Date.now()): Array<{ shareToken: string; incident: IncidentInfo }> {
+    if (this.simulatorConnected === connected) return [];
+    this.simulatorConnected = connected;
+    return this.recordSystemEvent(
+      'simulator_status',
+      { reason: connected ? 'connected' : 'disconnected' },
+      now,
+    );
+  }
+
+  recordSystemEvent(
+    type: IncidentEventType,
+    extra: { deviceId?: string; message?: string; location?: IncidentLocationEventData; reason?: string },
+    now = Date.now(),
+  ): Array<{ shareToken: string; incident: IncidentInfo }> {
+    const updated: Array<{ shareToken: string; incident: IncidentInfo }> = [];
+    for (const record of this.incidents.values()) {
+      if (record.status !== 'active') continue;
+      this.appendEvent(record, type, now, undefined, extra);
+      updated.push({ shareToken: record.shareToken, incident: this.snapshot(record, now) });
+    }
+    return updated;
+  }
 
   create(now = Date.now()): CreateIncidentResponse {
     const shareToken = randomSecret();
@@ -499,13 +524,15 @@ export class IncidentStore {
     type: IncidentEventType,
     timestamp: number,
     participant?: ParticipantRecord,
-    extra?: { location?: IncidentLocationEventData; reason?: string },
+    extra?: { deviceId?: string; message?: string; location?: IncidentLocationEventData; reason?: string },
   ): void {
     const event: IncidentEvent = {
       seq: record.nextSeq++,
       type,
       timestamp,
       ...(participant ? { participantId: participant.id, participantName: participant.name } : {}),
+      ...(extra?.deviceId ? { deviceId: extra.deviceId } : {}),
+      ...(extra?.message ? { message: extra.message } : {}),
       ...(extra?.location ? { location: { ...extra.location } } : {}),
       ...(extra?.reason ? { reason: extra.reason } : {}),
     };
@@ -529,6 +556,7 @@ export class IncidentStore {
       createdAt: record.createdAt,
       endedAt: record.endedAt,
       serverTime,
+      simulatorConnected: this.simulatorConnected,
       participants,
       events: record.events.map((e) => ({
         ...e,

@@ -183,6 +183,7 @@ export type FaultKind =
   | 'socket-delay'
   | 'socket-drop'
   | 'sim-offline'
+  | 'drone-power-loss'
   | 'video-freeze'
   | 'video-stutter'
   | 'video-degrade'
@@ -194,6 +195,7 @@ export const FAULT_KINDS: FaultKind[] = [
   'socket-delay',
   'socket-drop',
   'sim-offline',
+  'drone-power-loss',
   'video-freeze',
   'video-stutter',
   'video-degrade',
@@ -232,6 +234,10 @@ export type IncidentEventType =
   | 'left'
   | 'location_updated'
   | 'location_unavailable'
+  | 'simulator_status'
+  | 'drone_status'
+  | 'drone_position'
+  | 'drone_alert'
   | 'ended';
 
 export interface IncidentEvent {
@@ -240,8 +246,17 @@ export interface IncidentEvent {
   timestamp: number;
   participantId?: string;
   participantName?: string;
+  deviceId?: string;
+  message?: string;
   location?: import('./location.js').IncidentLocationEventData;
   reason?: string;
+}
+
+export interface IncidentTelemetryMessage {
+  topic: string;
+  payload: unknown;
+  /** Server timestamp when this value was first received (never overwritten on replay). */
+  receivedAt: number;
 }
 
 export interface IncidentParticipant {
@@ -261,6 +276,7 @@ export interface IncidentInfo {
   createdAt: number;
   endedAt: number | null;
   serverTime: number;
+  simulatorConnected: boolean;
   participants: IncidentParticipant[];
   events: IncidentEvent[];
 }
@@ -285,6 +301,7 @@ export interface JoinIncidentResponse {
 export const INCIDENT_EVENTS = {
   STATE: 'incident:state',
   ENDED: 'incident:ended',
+  TELEMETRY: 'incident:telemetry',
   LOCATION: 'incident:location',
   LOCATION_UNAVAILABLE: 'incident:location_unavailable',
   TIME_SYNC: 'incident:time_sync',
