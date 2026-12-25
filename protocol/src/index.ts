@@ -218,6 +218,8 @@ export interface ActiveFault {
   value?: number;
 }
 
+export * from './location.js';
+
 export type IncidentStatus = 'active' | 'ended';
 
 export type ParticipantStatus = 'connected' | 'offline' | 'left';
@@ -228,6 +230,8 @@ export type IncidentEventType =
   | 'disconnected'
   | 'reconnected'
   | 'left'
+  | 'location_updated'
+  | 'location_unavailable'
   | 'ended';
 
 export interface IncidentEvent {
@@ -236,6 +240,8 @@ export interface IncidentEvent {
   timestamp: number;
   participantId?: string;
   participantName?: string;
+  location?: import('./location.js').IncidentLocationEventData;
+  reason?: string;
 }
 
 export interface IncidentParticipant {
@@ -244,6 +250,9 @@ export interface IncidentParticipant {
   status: ParticipantStatus;
   joinedAt: number;
   lastSeenAt: number;
+  locationStatus: import('./location.js').LocationStatus;
+  locationUnavailableReason?: 'denied' | 'error' | 'unsupported';
+  location: import('./location.js').ParticipantLocation | null;
 }
 
 export interface IncidentInfo {
@@ -251,6 +260,7 @@ export interface IncidentInfo {
   status: IncidentStatus;
   createdAt: number;
   endedAt: number | null;
+  serverTime: number;
   participants: IncidentParticipant[];
   events: IncidentEvent[];
 }
@@ -275,6 +285,9 @@ export interface JoinIncidentResponse {
 export const INCIDENT_EVENTS = {
   STATE: 'incident:state',
   ENDED: 'incident:ended',
+  LOCATION: 'incident:location',
+  LOCATION_UNAVAILABLE: 'incident:location_unavailable',
+  TIME_SYNC: 'incident:time_sync',
   SUBSCRIBE: 'Subscribe',
   UNSUBSCRIBE: 'Unsubscribe',
 } as const;

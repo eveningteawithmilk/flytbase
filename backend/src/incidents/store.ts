@@ -1,11 +1,17 @@
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { LOCATION_THRESHOLDS, movedMeaningfully } from '@cockpit/protocol';
 import type {
   CreateIncidentResponse,
   IncidentEvent,
   IncidentEventType,
   IncidentInfo,
+  IncidentLocationEventData,
   IncidentParticipant,
   IncidentStatus,
+  LocationStatus,
+  LocationUnavailablePayload,
+  LocationUpdatePayload,
+  ParticipantLocation,
   ParticipantStatus,
 } from '@cockpit/protocol';
 
@@ -23,6 +29,11 @@ function safeEqual(a: string, b: string): boolean {
   return timingSafeEqual(bufA, bufB);
 }
 
+interface SocketLocationState {
+  status: 'available' | 'unavailable';
+  reason?: 'denied' | 'error' | 'unsupported';
+}
+
 interface ParticipantRecord {
   id: string;
   name: string;
@@ -31,7 +42,12 @@ interface ParticipantRecord {
   everConnected: boolean;
   joinedAt: number;
   lastSeenAt: number;
+  locationStatus: LocationStatus;
+  locationUnavailableReason?: 'denied' | 'error' | 'unsupported';
+  location: ParticipantLocation | null;
+  lastLoggedLocation: IncidentLocationEventData | null;
   sockets: Set<string>;
+  socketLocationStates: Map<string, SocketLocationState>;
 }
 
 interface IncidentRecord {
@@ -46,7 +62,7 @@ interface IncidentRecord {
   events: IncidentEvent[];
 }
 
-export type IncidentError = 'not_found' | 'ended' | 'unauthorized' | 'invalid_name' | 'left';
+export type IncidentError = 'not_found' | 'ended' | 'unauthorized' | 'invalid_name' | 'left' | 'invalid_location';
 
 export type IncidentResult<T> = { ok: true } & T | { ok: false; reason: IncidentError };
 
@@ -136,15 +152,21 @@ export class IncidentStore {
       return { ok: false, reason: 'invalid_name' };
     }
 
+    const uniqueName = this.allocateDisplayName(record, name);
+
     const participant: ParticipantRecord = {
       id: randomUUID(),
-      name,
+      name: uniqueName,
       token: randomSecret(),
       status: 'offline',
       everConnected: false,
       joinedAt: now,
       lastSeenAt: now,
+      locationStatus: 'unknown',
+      location: null,
+      lastLoggedLocation: null,
       sockets: new Set(),
+      socketLocationStates: new Map(),
     };
     record.participants.set(participant.id, participant);
     if (clientKey) record.clientKeys.set(clientKey, participant.id);
@@ -204,16 +226,24 @@ export class IncidentStore {
     if (!participant) return null;
 
     participant.sockets.delete(socketId);
+    participant.socketLocationStates.delete(socketId);
     if (participant.status === 'left') return null;
+
+    let changed = false;
+
+    // If the sending tab closed and only a denied/unavailable tab remains,
+    // keep participant.location (so its age keeps growing) and flip locationStatus to unavailable.
+    const locChanged = this.recomputeLocationStatus(record, participant, now);
+    if (locChanged) changed = true;
 
     if (participant.sockets.size === 0 && participant.status === 'connected') {
       participant.status = 'offline';
       participant.lastSeenAt = now;
       this.appendEvent(record, 'disconnected', now, participant);
-      return this.snapshot(record);
+      changed = true;
     }
 
-    return null;
+    return changed ? this.snapshot(record, now) : null;
   }
 
   leave(
@@ -240,6 +270,7 @@ export class IncidentStore {
 
     const socketIds = Array.from(participant.sockets);
     participant.sockets.clear();
+    participant.socketLocationStates.clear();
     participant.status = 'left';
     participant.lastSeenAt = now;
     this.appendEvent(record, 'left', now, participant);
@@ -269,6 +300,7 @@ export class IncidentStore {
     record.endedAt = now;
     for (const participant of record.participants.values()) {
       participant.sockets.clear();
+      participant.socketLocationStates.clear();
       if (participant.status === 'connected') {
         participant.status = 'offline';
         participant.lastSeenAt = now;
@@ -277,6 +309,181 @@ export class IncidentStore {
     this.appendEvent(record, 'ended', now);
 
     return { ok: true, incident: this.snapshot(record) };
+  }
+
+  updateLocation(
+    shareToken: string,
+    participantId: string,
+    payload: Partial<LocationUpdatePayload> | null | undefined,
+    now = Date.now(),
+    socketId?: string,
+  ): IncidentResult<{ incident: IncidentInfo; changed: boolean }> {
+    const record = this.incidents.get(shareToken);
+    if (!record) return { ok: false, reason: 'not_found' };
+    if (record.status === 'ended') return { ok: false, reason: 'ended' };
+
+    const participant = record.participants.get(participantId);
+    if (!participant) return { ok: false, reason: 'unauthorized' };
+    if (participant.status === 'left') return { ok: false, reason: 'left' };
+
+    if (
+      !payload ||
+      typeof payload.latitude !== 'number' ||
+      !Number.isFinite(payload.latitude) ||
+      payload.latitude < -90 ||
+      payload.latitude > 90 ||
+      typeof payload.longitude !== 'number' ||
+      !Number.isFinite(payload.longitude) ||
+      payload.longitude < -180 ||
+      payload.longitude > 180
+    ) {
+      return { ok: false, reason: 'invalid_location' };
+    }
+
+    if (socketId) {
+      participant.socketLocationStates.set(socketId, { status: 'available' });
+    }
+
+    const clientTimestamp =
+      typeof payload.clientTimestamp === 'number' && Number.isFinite(payload.clientTimestamp)
+        ? payload.clientTimestamp
+        : now;
+    const rawAgeMs =
+      typeof payload.readingAgeMs === 'number' && Number.isFinite(payload.readingAgeMs) ? payload.readingAgeMs : 0;
+    const clampedAgeMs = Math.min(LOCATION_THRESHOLDS.MAX_READING_AGE_MS, Math.max(0, rawAgeMs));
+    const accuracy =
+      typeof payload.accuracy === 'number' && Number.isFinite(payload.accuracy) && payload.accuracy >= 0
+        ? payload.accuracy
+        : undefined;
+
+    // Re-sending the same or older GPS reading must NEVER reset its age.
+    if (participant.location && clientTimestamp <= participant.location.clientTimestamp) {
+      const recovered = this.recomputeLocationStatus(record, participant, now);
+      return { ok: true, incident: this.snapshot(record, now), changed: recovered };
+    }
+
+    const readingServerTime = now - clampedAgeMs;
+    const nextLocation: ParticipantLocation = {
+      latitude: payload.latitude,
+      longitude: payload.longitude,
+      ...(accuracy !== undefined ? { accuracy } : {}),
+      clientTimestamp,
+      readingServerTime,
+      receivedAt: now,
+    };
+
+    const eventLoc: IncidentLocationEventData = {
+      latitude: payload.latitude,
+      longitude: payload.longitude,
+      ...(accuracy !== undefined ? { accuracy } : {}),
+    };
+
+    const shouldLog =
+      participant.lastLoggedLocation === null ||
+      participant.locationStatus === 'unavailable' ||
+      movedMeaningfully(participant.lastLoggedLocation, eventLoc);
+
+    participant.location = nextLocation;
+    participant.locationStatus = 'available';
+    participant.locationUnavailableReason = undefined;
+    participant.lastSeenAt = now;
+
+    if (shouldLog) {
+      participant.lastLoggedLocation = eventLoc;
+      this.appendEvent(record, 'location_updated', now, participant, { location: eventLoc });
+    }
+
+    return { ok: true, incident: this.snapshot(record, now), changed: true };
+  }
+
+  markLocationUnavailable(
+    shareToken: string,
+    participantId: string,
+    payload: Partial<LocationUnavailablePayload> | null | undefined,
+    now = Date.now(),
+    socketId?: string,
+  ): IncidentResult<{ incident: IncidentInfo; changed: boolean }> {
+    const record = this.incidents.get(shareToken);
+    if (!record) return { ok: false, reason: 'not_found' };
+    if (record.status === 'ended') return { ok: false, reason: 'ended' };
+
+    const participant = record.participants.get(participantId);
+    if (!participant) return { ok: false, reason: 'unauthorized' };
+    if (participant.status === 'left') return { ok: false, reason: 'left' };
+
+    const reason: 'denied' | 'error' | 'unsupported' =
+      payload?.reason === 'denied' || payload?.reason === 'unsupported' ? payload.reason : 'error';
+
+    if (socketId) {
+      participant.socketLocationStates.set(socketId, { status: 'unavailable', reason });
+      // Do NOT let a denied tab override another connected tab that is actively sending locations.
+      const hasAvailableTab = Array.from(participant.socketLocationStates.values()).some(
+        (s) => s.status === 'available',
+      );
+      if (hasAvailableTab) {
+        return { ok: true, incident: this.snapshot(record, now), changed: false };
+      }
+    }
+
+    if (participant.locationStatus === 'unavailable' && participant.locationUnavailableReason === reason) {
+      return { ok: true, incident: this.snapshot(record, now), changed: false };
+    }
+
+    participant.locationStatus = 'unavailable';
+    participant.locationUnavailableReason = reason;
+    participant.lastSeenAt = now;
+    this.appendEvent(record, 'location_unavailable', now, participant, { reason });
+
+    return { ok: true, incident: this.snapshot(record, now), changed: true };
+  }
+
+  private allocateDisplayName(record: IncidentRecord, rawName: string, excludeId?: string): string {
+    const taken = new Set<string>();
+    for (const p of record.participants.values()) {
+      if (p.id === excludeId) continue;
+      taken.add(p.name.toLowerCase());
+    }
+    if (!taken.has(rawName.toLowerCase())) return rawName;
+    let n = 2;
+    while (taken.has(`${rawName} (${n})`.toLowerCase())) n++;
+    return `${rawName} (${n})`;
+  }
+
+  private recomputeLocationStatus(
+    record: IncidentRecord,
+    participant: ParticipantRecord,
+    now: number,
+  ): boolean {
+    if (participant.socketLocationStates.size === 0) return false;
+    let hasAvailable = false;
+    let unavailableReason: 'denied' | 'error' | 'unsupported' | undefined;
+    for (const state of participant.socketLocationStates.values()) {
+      if (state.status === 'available') {
+        hasAvailable = true;
+        break;
+      }
+      unavailableReason = state.reason ?? unavailableReason;
+    }
+    if (hasAvailable) {
+      if (participant.locationStatus !== 'available') {
+        participant.locationStatus = 'available';
+        participant.locationUnavailableReason = undefined;
+        return true;
+      }
+      return false;
+    }
+    // Only unavailable tabs remain: keep participant.location so its age continues to grow,
+    // and mark locationStatus unavailable so it is never shown as live.
+    if (participant.locationStatus !== 'unavailable' || participant.locationUnavailableReason !== unavailableReason) {
+      participant.locationStatus = 'unavailable';
+      participant.locationUnavailableReason = unavailableReason ?? 'error';
+      participant.lastSeenAt = now;
+      this.appendEvent(record, 'location_unavailable', now, participant, {
+        reason: participant.locationUnavailableReason,
+      });
+      return true;
+    }
+    return false;
   }
 
   private findParticipantByToken(record: IncidentRecord, token: string): ParticipantRecord | undefined {
@@ -292,31 +499,41 @@ export class IncidentStore {
     type: IncidentEventType,
     timestamp: number,
     participant?: ParticipantRecord,
+    extra?: { location?: IncidentLocationEventData; reason?: string },
   ): void {
     const event: IncidentEvent = {
       seq: record.nextSeq++,
       type,
       timestamp,
       ...(participant ? { participantId: participant.id, participantName: participant.name } : {}),
+      ...(extra?.location ? { location: { ...extra.location } } : {}),
+      ...(extra?.reason ? { reason: extra.reason } : {}),
     };
     record.events.push(event);
   }
 
-  private snapshot(record: IncidentRecord): IncidentInfo {
+  private snapshot(record: IncidentRecord, serverTime = Date.now()): IncidentInfo {
     const participants: IncidentParticipant[] = Array.from(record.participants.values()).map((p) => ({
       id: p.id,
       name: p.name,
       status: p.status,
       joinedAt: p.joinedAt,
       lastSeenAt: p.lastSeenAt,
+      locationStatus: p.locationStatus,
+      ...(p.locationUnavailableReason ? { locationUnavailableReason: p.locationUnavailableReason } : {}),
+      location: p.location ? { ...p.location } : null,
     }));
     return {
       shareToken: record.shareToken,
       status: record.status,
       createdAt: record.createdAt,
       endedAt: record.endedAt,
+      serverTime,
       participants,
-      events: record.events.map((e) => ({ ...e })),
+      events: record.events.map((e) => ({
+        ...e,
+        ...(e.location ? { location: { ...e.location } } : {}),
+      })),
     };
   }
 }

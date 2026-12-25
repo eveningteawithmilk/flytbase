@@ -27,6 +27,8 @@ function statusForError(reason: IncidentError): { status: number; message: strin
       return { status: 400, message: 'name must be 1 to 60 characters' };
     case 'left':
       return { status: 403, message: 'participant has left' };
+    case 'invalid_location':
+      return { status: 400, message: 'invalid location' };
   }
 }
 

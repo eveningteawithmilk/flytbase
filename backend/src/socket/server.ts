@@ -1,7 +1,15 @@
 import type { Server as HttpServer } from 'node:http';
 import { Server } from 'socket.io';
 import { CLIENT_EVENTS, INCIDENT_EVENTS, SIM_EVENTS } from '@cockpit/protocol';
-import type { Command, CommandAck, IncidentInfo, PublishMessage } from '@cockpit/protocol';
+import type {
+  Command,
+  CommandAck,
+  IncidentInfo,
+  LocationUnavailablePayload,
+  LocationUpdatePayload,
+  PublishMessage,
+  TimeSyncResponse,
+} from '@cockpit/protocol';
 import type { RetainedStore } from './retained.js';
 import type { FaultController } from '../control/faults.js';
 import type { IncidentStore } from '../incidents/store.js';
@@ -117,6 +125,48 @@ export function attachSocket(httpServer: HttpServer, deps: SocketDeps): SocketHu
     socket.on(INCIDENT_EVENTS.UNSUBSCRIBE, ({ topic }: { topic: string }) => {
       if (typeof topic === 'string') socket.leave(topic);
     });
+
+    socket.on(INCIDENT_EVENTS.TIME_SYNC, (ack?: (res: TimeSyncResponse) => void) => {
+      ack?.({ serverTime: Date.now() });
+    });
+
+    socket.on(
+      INCIDENT_EVENTS.LOCATION,
+      (payload: Partial<LocationUpdatePayload>, ack?: (res: { ok: boolean; error?: string }) => void) => {
+        const res = deps.incidents.updateLocation(shareToken, participantId, payload, Date.now(), socket.id);
+        if (!res.ok) {
+          ack?.({ ok: false, error: res.reason });
+          if (res.reason === 'ended') {
+            socket.emit(INCIDENT_EVENTS.ENDED, { shareToken });
+            socket.disconnect(true);
+          }
+          return;
+        }
+        if (res.changed) {
+          incidentNs.to(room).emit(INCIDENT_EVENTS.STATE, res.incident);
+        }
+        ack?.({ ok: true });
+      },
+    );
+
+    socket.on(
+      INCIDENT_EVENTS.LOCATION_UNAVAILABLE,
+      (payload: Partial<LocationUnavailablePayload>, ack?: (res: { ok: boolean; error?: string }) => void) => {
+        const res = deps.incidents.markLocationUnavailable(shareToken, participantId, payload, Date.now(), socket.id);
+        if (!res.ok) {
+          ack?.({ ok: false, error: res.reason });
+          if (res.reason === 'ended') {
+            socket.emit(INCIDENT_EVENTS.ENDED, { shareToken });
+            socket.disconnect(true);
+          }
+          return;
+        }
+        if (res.changed) {
+          incidentNs.to(room).emit(INCIDENT_EVENTS.STATE, res.incident);
+        }
+        ack?.({ ok: true });
+      },
+    );
 
     socket.on('disconnect', () => {
       const updated = deps.incidents.onSocketDisconnect(shareToken, participantId, socket.id);
