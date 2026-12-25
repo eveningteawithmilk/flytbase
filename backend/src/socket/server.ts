@@ -212,6 +212,7 @@ export function attachSocket(httpServer: HttpServer, deps: SocketDeps): SocketHu
   });
 
   incidentNs.use((socket, next) => {
+    if (faults()?.socketRefused()) return next(new Error('unavailable'));
     const shareToken = typeof socket.handshake.auth?.shareToken === 'string' ? socket.handshake.auth.shareToken : '';
     const participantToken =
       typeof socket.handshake.auth?.participantToken === 'string' ? socket.handshake.auth.participantToken : '';
@@ -408,7 +409,10 @@ export function attachSocket(httpServer: HttpServer, deps: SocketDeps): SocketHu
   return {
     io,
     publish,
-    kickClients: () => io.of('/').disconnectSockets(true),
+    kickClients: () => {
+      io.of('/').disconnectSockets(true);
+      incidentNs.disconnectSockets(true);
+    },
     kickSimulator: () => sim.disconnectSockets(true),
     emitIncidentState: (shareToken, _incident) => {
       emitIncidentSnapshot(shareToken);

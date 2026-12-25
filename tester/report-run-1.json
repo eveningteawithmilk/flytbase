@@ -1,0 +1,38 @@
+{
+  "verdict": "PROBLEMS FOUND",
+  "timestamp": "2026-12-25T12:19:15.335Z",
+  "totalDurationMs": 113115,
+  "passedCount": 4,
+  "failedCount": 1,
+  "scenarios": [
+    {
+      "title": "1. Two people join and each appears exactly once",
+      "status": "passed",
+      "durationMs": 26334
+    },
+    {
+      "title": "2. Cut power to Drone 1: it stops showing live, Drone 2 stays live, then recovers",
+      "status": "passed",
+      "durationMs": 12476
+    },
+    {
+      "title": "3. Refuse socket connections: nothing may still say live, then recovers cleanly",
+      "status": "failed",
+      "durationMs": 19570,
+      "error": "Error: Nothing may still say live while sockets are refused\n\nNothing may still say live while sockets are refused\n\nexpect(received).toEqual(expected) // deep equality\n\n- Expected  - 2\n+ Received  + 2\n\n  Object {\n-   \"liveBadgeCount\": 0,\n-   \"liveDroneCount\": 0,\n+   \"liveBadgeCount\": 6,\n+   \"liveDroneCount\": 4,\n  }\n\nCall Log:\n- Timeout 12000ms exceeded while waiting on the predicate",
+      "screenshot": "D:\\flytbase-ahc-swe-qa-hackathon\\tester\\test-results\\incidents-3-Refuse-socket--1d025--live-then-recovers-cleanly\\test-failed-1.png",
+      "trace": "D:\\flytbase-ahc-swe-qa-hackathon\\tester\\test-results\\incidents-3-Refuse-socket--1d025--live-then-recovers-cleanly\\trace.zip",
+      "repro": "D:\\flytbase-ahc-swe-qa-hackathon\\tester\\test-results\\incidents-3-Refuse-socket--1d025--live-then-recovers-cleanly\\attachments\\repro-2b327606f7f31dfc7737b1f61d8e2b306252e5de.md"
+    },
+    {
+      "title": "4. Private message is never visible to a third person (UI, event log, WebSocket frames, and API)",
+      "status": "passed",
+      "durationMs": 32521
+    },
+    {
+      "title": "5. Moved pin appears once, in its new place, for everyone",
+      "status": "passed",
+      "durationMs": 18103
+    }
+  ]
+}

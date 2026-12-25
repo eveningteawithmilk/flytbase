@@ -1,0 +1,16 @@
+{
+  "name": "incident-response-tester",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Black-box Playwright testing system for Live Incident Response based on the product requirements PDFs.",
+  "scripts": {
+    "test": "playwright test",
+    "test:headed": "playwright test --headed",
+    "report": "node -e \"console.log(require('fs').readFileSync('report.md','utf8'))\""
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.49.1",
+    "@types/node": "^20.17.10",
+    "typescript": "^5.7.2"
+  }
+}

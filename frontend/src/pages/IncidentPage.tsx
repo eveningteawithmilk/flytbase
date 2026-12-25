@@ -473,7 +473,23 @@ export function IncidentPage() {
     });
     socketRef.current = socket;
 
+    let reconnectTimer: number | null = null;
+    const clearReconnectTimer = () => {
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+    };
+    const scheduleReconnect = (delayMs: number) => {
+      if (reconnectTimer !== null) return;
+      reconnectTimer = window.setTimeout(() => {
+        reconnectTimer = null;
+        if (socketRef.current === socket && !socket.connected) socket.connect();
+      }, delayMs);
+    };
+
     socket.on('connect', () => {
+      clearReconnectTimer();
       setViewerConnected(true);
       runTimeSync(socket);
       socket.emit(INCIDENT_EVENTS.SUBSCRIBE, { topic: DEVICES_TOPIC });
@@ -486,8 +502,12 @@ export function IncidentPage() {
       }
     });
 
-    socket.on('disconnect', () => {
+    socket.on('disconnect', (reason: string) => {
       setViewerConnected(false);
+      // socket.io does not auto-reconnect after a server-side disconnect (socket-kick / socket-refuse).
+      if (reason === 'io server disconnect') {
+        scheduleReconnect(1000);
+      }
     });
 
     socket.on(INCIDENT_EVENTS.STATE, (next: IncidentInfo) => {
@@ -580,10 +600,14 @@ export function IncidentPage() {
       } else if (err.message === 'not_found') {
         teardownLiveAccess();
         setPhase('not_found');
+      } else if (!socket.active) {
+        // Middleware rejection (e.g. socket-refuse) leaves the socket inactive; retry manually.
+        scheduleReconnect(2000);
       }
     });
 
     return () => {
+      clearReconnectTimer();
       teardownLiveAccess();
     };
   }, [phase, participant, token, markEnded, teardownLiveAccess, runTimeSync, sendPendingOverSocket]);

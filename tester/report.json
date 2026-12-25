@@ -1,0 +1,34 @@
+{
+  "verdict": "HEALTHY",
+  "timestamp": "2026-12-25T12:53:37.137Z",
+  "totalDurationMs": 113270,
+  "passedCount": 5,
+  "failedCount": 0,
+  "scenarios": [
+    {
+      "title": "1. Two people join and each appears exactly once",
+      "status": "passed",
+      "durationMs": 25283
+    },
+    {
+      "title": "2. Cut power to Drone 1: it stops showing live, Drone 2 stays live, then recovers",
+      "status": "passed",
+      "durationMs": 14757
+    },
+    {
+      "title": "3. Refuse socket connections: nothing may still say live, then recovers cleanly",
+      "status": "passed",
+      "durationMs": 7991
+    },
+    {
+      "title": "4. Private message is never visible to a third person (UI, event log, WebSocket frames, and API)",
+      "status": "passed",
+      "durationMs": 40824
+    },
+    {
+      "title": "5. Moved pin appears once, in its new place, for everyone",
+      "status": "passed",
+      "durationMs": 22542
+    }
+  ]
+}
