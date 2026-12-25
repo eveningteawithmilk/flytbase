@@ -217,3 +217,64 @@ export interface ActiveFault {
   until: number | null;
   value?: number;
 }
+
+export type IncidentStatus = 'active' | 'ended';
+
+export type ParticipantStatus = 'connected' | 'offline' | 'left';
+
+export type IncidentEventType =
+  | 'created'
+  | 'joined'
+  | 'disconnected'
+  | 'reconnected'
+  | 'left'
+  | 'ended';
+
+export interface IncidentEvent {
+  seq: number;
+  type: IncidentEventType;
+  timestamp: number;
+  participantId?: string;
+  participantName?: string;
+}
+
+export interface IncidentParticipant {
+  id: string;
+  name: string;
+  status: ParticipantStatus;
+  joinedAt: number;
+  lastSeenAt: number;
+}
+
+export interface IncidentInfo {
+  shareToken: string;
+  status: IncidentStatus;
+  createdAt: number;
+  endedAt: number | null;
+  participants: IncidentParticipant[];
+  events: IncidentEvent[];
+}
+
+export interface CreateIncidentResponse {
+  shareToken: string;
+  ownerToken: string;
+  incident: IncidentInfo;
+}
+
+export interface JoinIncidentRequest {
+  name: string;
+  clientKey?: string;
+}
+
+export interface JoinIncidentResponse {
+  participantId: string;
+  participantToken: string;
+  incident: IncidentInfo;
+}
+
+export const INCIDENT_EVENTS = {
+  STATE: 'incident:state',
+  ENDED: 'incident:ended',
+  SUBSCRIBE: 'Subscribe',
+  UNSUBSCRIBE: 'Unsubscribe',
+} as const;

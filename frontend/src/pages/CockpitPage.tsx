@@ -1,6 +1,7 @@
-import { Suspense, lazy, useEffect } from 'react';
+import { Suspense, lazy, useEffect, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { DEVICES_TOPIC } from '@cockpit/protocol';
-import type { DeviceInfo } from '@cockpit/protocol';
+import type { CreateIncidentResponse, DeviceInfo } from '@cockpit/protocol';
 import { apiFetch } from '../api/client';
 import { config } from '../config';
 import { useDeviceSubscriptions } from '../hooks/useDeviceSubscriptions';
@@ -15,8 +16,22 @@ import { VideoTile } from '../components/VideoTile';
 const CesiumMap = lazy(() => import('../components/CesiumMap').then((m) => ({ default: m.CesiumMap })));
 
 export function CockpitPage() {
+  const navigate = useNavigate();
   const devices = useTelemetryStore((s) => s.devices);
   const setDevices = useTelemetryStore((s) => s.setDevices);
+  const [startingIncident, setStartingIncident] = useState(false);
+
+  const handleStartIncident = async () => {
+    if (startingIncident) return;
+    setStartingIncident(true);
+    try {
+      const created = await apiFetch<CreateIncidentResponse>('/api/incidents', { method: 'POST' });
+      localStorage.setItem(`incident-owner:${created.shareToken}`, created.ownerToken);
+      navigate(`/incident/${created.shareToken}`);
+    } finally {
+      setStartingIncident(false);
+    }
+  };
 
   useEffect(() => {
     socketClient.connect(config.apiUrl, config.orgId);
@@ -41,6 +56,15 @@ export function CockpitPage() {
       <header className="cockpit-top">
         <div className="brand">FlytBase Cockpit</div>
         <div className="top-right">
+          <button
+            type="button"
+            className="btn btn-primary btn-small"
+            onClick={handleStartIncident}
+            disabled={startingIncident}
+            data-testid="start-incident-btn"
+          >
+            {startingIncident ? 'Starting…' : 'Start incident'}
+          </button>
           <SocketBadge />
           <a className="dashboard-link" href={`${config.apiUrl}/dashboard`} target="_blank" rel="noreferrer">
             Control panel →

@@ -8,6 +8,8 @@ import { controlRouter } from './control/router.js';
 import { FaultController } from './control/faults.js';
 import { SimClient } from './control/sim-client.js';
 import { VideoController } from './control/video.js';
+import { incidentsRouter } from './incidents/router.js';
+import { IncidentStore } from './incidents/store.js';
 import { RetainedStore } from './socket/retained.js';
 import { attachSocket } from './socket/server.js';
 
@@ -28,6 +30,7 @@ export function createApp(opts: AppOptions) {
   const app = express();
   const httpServer = createServer(app);
   const retained = new RetainedStore();
+  const incidents = new IncidentStore();
   const sim = new SimClient(opts.simUrl);
   const startedAt = Date.now();
   let simConnected = false;
@@ -37,6 +40,7 @@ export function createApp(opts: AppOptions) {
     simSharedSecret: opts.simSharedSecret,
     corsOrigin: opts.corsOrigin,
     retained,
+    incidents,
     onCommand: async (cmd: Command): Promise<CommandAck> => {
       try {
         return await sim.command(cmd);
@@ -92,10 +96,18 @@ export function createApp(opts: AppOptions) {
   });
 
   app.use('/api/control', controlRouter(sim, video, faults));
+  app.use(
+    '/api/incidents',
+    incidentsRouter(incidents, {
+      onIncidentChanged: hub.emitIncidentState,
+      onParticipantLeft: (_shareToken, socketIds) => hub.disconnectIncidentSockets(socketIds),
+      onIncidentEnded: hub.endIncident,
+    }),
+  );
 
   app.get('/dashboard', (_req, res) => res.sendFile(join(publicDir, 'dashboard.html')));
   app.use('/dashboard', express.static(publicDir));
   app.get('/', (_req, res) => res.redirect('/dashboard'));
 
-  return { app, httpServer, io: hub.io, publish: hub.publish, sim, video, retained, faults };
+  return { app, httpServer, io: hub.io, publish: hub.publish, sim, video, retained, faults, incidents };
 }

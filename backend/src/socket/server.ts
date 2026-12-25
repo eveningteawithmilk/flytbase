@@ -1,14 +1,16 @@
 import type { Server as HttpServer } from 'node:http';
 import { Server } from 'socket.io';
-import { CLIENT_EVENTS, SIM_EVENTS } from '@cockpit/protocol';
-import type { Command, CommandAck, PublishMessage } from '@cockpit/protocol';
+import { CLIENT_EVENTS, INCIDENT_EVENTS, SIM_EVENTS } from '@cockpit/protocol';
+import type { Command, CommandAck, IncidentInfo, PublishMessage } from '@cockpit/protocol';
 import type { RetainedStore } from './retained.js';
 import type { FaultController } from '../control/faults.js';
+import type { IncidentStore } from '../incidents/store.js';
 
 export interface SocketDeps {
   simSharedSecret: string;
   corsOrigin: string[];
   retained: RetainedStore;
+  incidents: IncidentStore;
   onCommand: (cmd: Command) => Promise<CommandAck>;
   onSimStatus: (connected: boolean) => void;
   /** Set after construction so the controller can kick sockets through the hub. */
@@ -20,11 +22,19 @@ export interface SocketHub {
   publish: (msg: PublishMessage) => void;
   kickClients: () => void;
   kickSimulator: () => void;
+  emitIncidentState: (shareToken: string, incident: IncidentInfo) => void;
+  disconnectIncidentSockets: (socketIds: string[]) => void;
+  endIncident: (shareToken: string, incident: IncidentInfo) => void;
+}
+
+function incidentRoom(shareToken: string): string {
+  return `incident:${shareToken}`;
 }
 
 export function attachSocket(httpServer: HttpServer, deps: SocketDeps): SocketHub {
   const origin = deps.corsOrigin.includes('*') ? '*' : deps.corsOrigin;
   const io = new Server(httpServer, { cors: { origin } });
+  const incidentNs = io.of('/incident');
 
   const faults = () => deps.faults?.();
 
@@ -32,7 +42,10 @@ export function attachSocket(httpServer: HttpServer, deps: SocketDeps): SocketHu
     const f = faults();
     if (f?.shouldDrop(msg.topic)) return;
     if (!msg.topic.endsWith('/alerts')) deps.retained.set(msg.topic, msg.payload);
-    const emit = () => io.of('/').to(msg.topic).emit(msg.topic, msg.payload);
+    const emit = () => {
+      io.of('/').to(msg.topic).emit(msg.topic, msg.payload);
+      incidentNs.to(msg.topic).emit(msg.topic, msg.payload);
+    };
     const delay = f?.delayFor() ?? 0;
     if (delay > 0) setTimeout(emit, delay);
     else emit();
@@ -64,6 +77,53 @@ export function attachSocket(httpServer: HttpServer, deps: SocketDeps): SocketHu
     });
   });
 
+  incidentNs.use((socket, next) => {
+    const shareToken = typeof socket.handshake.auth?.shareToken === 'string' ? socket.handshake.auth.shareToken : '';
+    const participantToken =
+      typeof socket.handshake.auth?.participantToken === 'string' ? socket.handshake.auth.participantToken : '';
+    const res = deps.incidents.onSocketConnect(shareToken, participantToken, socket.id);
+    if (!res.ok) return next(new Error(res.reason));
+    socket.data.shareToken = shareToken;
+    socket.data.participantId = res.participantId;
+    socket.data.initialIncident = res.incident;
+    socket.data.changed = res.changed;
+    next();
+  });
+
+  incidentNs.on('connection', (socket) => {
+    const shareToken = socket.data.shareToken as string;
+    const participantId = socket.data.participantId as string;
+    const room = incidentRoom(shareToken);
+    socket.join(room);
+
+    if (socket.data.changed) {
+      incidentNs.to(room).emit(INCIDENT_EVENTS.STATE, socket.data.initialIncident);
+    } else {
+      socket.emit(INCIDENT_EVENTS.STATE, socket.data.initialIncident);
+    }
+
+    socket.on(INCIDENT_EVENTS.SUBSCRIBE, ({ topic }: { topic: string }) => {
+      if (typeof topic !== 'string') return;
+      if (!deps.incidents.isActive(shareToken)) {
+        socket.emit(INCIDENT_EVENTS.ENDED, { shareToken });
+        socket.disconnect(true);
+        return;
+      }
+      socket.join(topic);
+      const last = deps.retained.get(topic);
+      if (last !== undefined) socket.emit(topic, last);
+    });
+
+    socket.on(INCIDENT_EVENTS.UNSUBSCRIBE, ({ topic }: { topic: string }) => {
+      if (typeof topic === 'string') socket.leave(topic);
+    });
+
+    socket.on('disconnect', () => {
+      const updated = deps.incidents.onSocketDisconnect(shareToken, participantId, socket.id);
+      if (updated) incidentNs.to(room).emit(INCIDENT_EVENTS.STATE, updated);
+    });
+  });
+
   const sim = io.of('/sim');
   sim.use((socket, next) => {
     if (socket.handshake.auth?.secret !== deps.simSharedSecret) return next(new Error('unauthorized'));
@@ -83,5 +143,19 @@ export function attachSocket(httpServer: HttpServer, deps: SocketDeps): SocketHu
     publish,
     kickClients: () => io.of('/').disconnectSockets(true),
     kickSimulator: () => sim.disconnectSockets(true),
+    emitIncidentState: (shareToken, incident) => {
+      incidentNs.to(incidentRoom(shareToken)).emit(INCIDENT_EVENTS.STATE, incident);
+    },
+    disconnectIncidentSockets: (socketIds) => {
+      for (const id of socketIds) {
+        incidentNs.sockets.get(id)?.disconnect(true);
+      }
+    },
+    endIncident: (shareToken, incident) => {
+      const room = incidentRoom(shareToken);
+      incidentNs.to(room).emit(INCIDENT_EVENTS.STATE, incident);
+      incidentNs.to(room).emit(INCIDENT_EVENTS.ENDED, { shareToken, endedAt: incident.endedAt });
+      incidentNs.in(room).disconnectSockets(true);
+    },
   };
 }
