@@ -1,4 +1,4 @@
-import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { type ChangeEvent, type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
 import { io, type Socket } from 'socket.io-client';
 import {
@@ -6,6 +6,7 @@ import {
   DRONE_ATTRIBUTES,
   INCIDENT_EVENTS,
   LOCATION_THRESHOLDS,
+  MESSAGE_LIMITS,
   createClockSyncState,
   estimateServerNow,
   formatLocationAge,
@@ -26,10 +27,14 @@ import type {
   FlightStatusPayload,
   FreshnessState,
   GlobalPositionPayload,
+  IncidentAnnotation,
   IncidentInfo,
+  IncidentMessage,
   IncidentTelemetryMessage,
   JoinIncidentResponse,
+  LatLng,
   LocationUpdatePayload,
+  MessageReceiptStatus,
   TimeSyncResponse,
   VideoPayload,
 } from '@cockpit/protocol';
@@ -37,11 +42,21 @@ import { apiFetch } from '../api/client';
 import { IncidentMap, type IncidentMapDrone, type IncidentMapMarker } from '../components/IncidentMap';
 import { playWhep, type WhepState } from '../components/whep';
 import { config } from '../config';
+import { shrinkPhotoToDataUrl } from '../utils/photo';
 
 interface SavedParticipant {
   participantId: string;
   participantToken: string;
   name: string;
+}
+
+interface PendingOutgoingMessage {
+  clientMessageId: string;
+  recipientIds: string[];
+  text: string;
+  photoDataUrl: string | null;
+  createdAt: number;
+  error?: string;
 }
 
 interface ReceivedValue<T = unknown> {
@@ -60,6 +75,8 @@ interface DroneFeed {
   [extra: string]: unknown;
 }
 
+type MapMode = 'view' | 'pin' | 'area' | 'move';
+
 function getOrCreateClientKey(shareToken: string): string {
   const key = `incident-client-key:${shareToken}`;
   const existing = localStorage.getItem(key);
@@ -70,6 +87,12 @@ function getOrCreateClientKey(shareToken: string): string {
       : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
   localStorage.setItem(key, created);
   return created;
+}
+
+function makeUuid(): string {
+  return typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 }
 
 function loadSavedParticipant(shareToken: string): SavedParticipant | null {
@@ -102,9 +125,7 @@ function flattenFields(value: unknown, prefix = ''): Array<{ key: string; val: s
     return [{ key: prefix, val: formatted }];
   }
   if (typeof value === 'string') return [{ key: prefix, val: value }];
-  if (Array.isArray(value)) {
-    return [{ key: prefix, val: JSON.stringify(value) }];
-  }
+  if (Array.isArray(value)) return [{ key: prefix, val: JSON.stringify(value) }];
   if (typeof value === 'object') {
     const rows: Array<{ key: string; val: string }> = [];
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
@@ -136,6 +157,14 @@ function FreshnessBadge({ state, ageMs }: { state: FreshnessState; ageMs?: numbe
       {typeof ageMs === 'number' && state !== 'unavailable' ? ` · ${formatLocationAge(ageMs)}` : ''}
     </span>
   );
+}
+
+function summarizeReceipt(receipts: Record<string, MessageReceiptStatus>): MessageReceiptStatus {
+  const vals = Object.values(receipts);
+  if (vals.length === 0) return 'sent';
+  if (vals.every((v) => v === 'seen')) return 'seen';
+  if (vals.some((v) => v === 'delivered' || v === 'seen')) return 'delivered';
+  return 'sent';
 }
 
 function IncidentVideo({
@@ -172,7 +201,6 @@ function IncidentVideo({
       el,
       (nextState) => {
         setWhepState(nextState);
-        // After a reconnect (or while connecting), do NOT show live until a new frame arrives.
         if (nextState === 'connecting' || nextState === 'reconnecting') {
           setLastFrameAtMs(null);
         }
@@ -242,17 +270,41 @@ export function IncidentPage() {
   const [feeds, setFeeds] = useState<Record<string, DroneFeed>>({});
   const [selectedDroneId, setSelectedDroneId] = useState<string | null>(null);
 
-  // Fake location controls for multi-window testing
+  // Annotations
+  const [mapMode, setMapMode] = useState<MapMode>('view');
+  const [annLabel, setAnnLabel] = useState('');
+  const [draftPoints, setDraftPoints] = useState<LatLng[]>([]);
+  const [movingAnnotationId, setMovingAnnotationId] = useState<string | null>(null);
+  const [annError, setAnnError] = useState<string | null>(null);
+
+  // Messages + photos + offline outbox + incoming banner
+  const [msgText, setMsgText] = useState('');
+  const [msgPhoto, setMsgPhoto] = useState<string | null>(null);
+  const [msgPhotoError, setMsgPhotoError] = useState<string | null>(null);
+  const [msgRecipients, setMsgRecipients] = useState<string[]>([]);
+  const [outbox, setOutbox] = useState<PendingOutgoingMessage[]>([]);
+  const [bannerMessage, setBannerMessage] = useState<IncidentMessage | null>(null);
+  const [messagesOpen, setMessagesOpen] = useState(false);
+
+  // Fake location controls
   const [useFakeLocation, setUseFakeLocation] = useState(hasUrlFake);
   const [fakeLat, setFakeLat] = useState(initialFakeLat ?? '18.5204');
   const [fakeLng, setFakeLng] = useState(initialFakeLng ?? '73.8567');
   const [pauseLocation, setPauseLocation] = useState(false);
 
   const socketRef = useRef<Socket | null>(null);
+  const messagesSectionRef = useRef<HTMLDivElement>(null);
+  const outboxRef = useRef<PendingOutgoingMessage[]>([]);
   const subscribedRef = useRef<Set<string>>(new Set());
   const clockSyncRef = useRef<ClockSyncState>(createClockSyncState());
   const lastReadingRef = useRef<{ latitude: number; longitude: number; accuracy?: number; timestamp: number } | null>(null);
   const syncTimersRef = useRef<number[]>([]);
+  const messagesOpenRef = useRef(false);
+  const participantRef = useRef<SavedParticipant | null>(participant);
+
+  outboxRef.current = outbox;
+  messagesOpenRef.current = messagesOpen;
+  participantRef.current = participant;
 
   const ownerToken = token ? localStorage.getItem(`incident-owner:${token}`) : null;
   const shareUrl = `${window.location.origin}/incident/${token}`;
@@ -276,6 +328,7 @@ export function IncidentPage() {
     setKnownDrones({});
     setFeeds({});
     setSelectedDroneId(null);
+    setBannerMessage(null);
   }, [clearSyncTimers]);
 
   const markEnded = useCallback(() => {
@@ -284,6 +337,55 @@ export function IncidentPage() {
     setParticipant(null);
     setPhase('ended');
   }, [teardownLiveAccess, token]);
+
+  const sendPendingOverSocket = useCallback((socket: Socket, pending: PendingOutgoingMessage) => {
+    socket.emit(
+      INCIDENT_EVENTS.MESSAGE_SEND,
+      {
+        clientMessageId: pending.clientMessageId,
+        recipientIds: pending.recipientIds,
+        text: pending.text,
+        photoDataUrl: pending.photoDataUrl,
+      },
+      (res: { ok: boolean; error?: string; message?: IncidentMessage }) => {
+        if (res?.ok) {
+          setOutbox((prev) => prev.filter((item) => item.clientMessageId !== pending.clientMessageId));
+          if (res.message) {
+            setIncident((prev) => {
+              if (!prev) return prev;
+              if (prev.messages.some((m) => m.id === res.message!.id)) return prev;
+              return { ...prev, messages: [...prev.messages, res.message!] };
+            });
+          }
+        } else {
+          const msg =
+            res?.error === 'photo_too_large'
+              ? 'Photo is too large to send (max ~350 KB).'
+              : res?.error ?? 'Failed to send';
+          setOutbox((prev) =>
+            prev.map((item) =>
+              item.clientMessageId === pending.clientMessageId ? { ...item, error: msg } : item,
+            ),
+          );
+          if (res?.error === 'photo_too_large') {
+            setMsgPhotoError(msg);
+          }
+        }
+      },
+    );
+  }, []);
+
+  const markVisibleMessagesSeen = useCallback((msgs: IncidentMessage[]) => {
+    const socket = socketRef.current;
+    const me = participantRef.current;
+    if (!socket?.connected || !me) return;
+    for (const m of msgs) {
+      if (m.senderId === me.participantId) continue;
+      if (m.receipts[me.participantId] !== 'seen') {
+        socket.emit(INCIDENT_EVENTS.MESSAGE_SEEN, { messageId: m.id });
+      }
+    }
+  }, []);
 
   const emitLocation = useCallback((reading: { latitude: number; longitude: number; accuracy?: number; timestamp: number }) => {
     const socket = socketRef.current;
@@ -378,6 +480,10 @@ export function IncidentPage() {
       for (const t of subscribedRef.current) {
         socket.emit(INCIDENT_EVENTS.SUBSCRIBE, { topic: t });
       }
+      // Retry any queued offline messages with the SAME clientMessageId (no duplicates).
+      for (const pending of outboxRef.current) {
+        if (!pending.error) sendPendingOverSocket(socket, pending);
+      }
     });
 
     socket.on('disconnect', () => {
@@ -386,7 +492,42 @@ export function IncidentPage() {
 
     socket.on(INCIDENT_EVENTS.STATE, (next: IncidentInfo) => {
       setIncident(next);
-      if (next.status === 'ended') markEnded();
+      if (next.status === 'ended') {
+        markEnded();
+        return;
+      }
+      // Acknowledge delivered (NOT seen) for any incoming messages already in state.
+      for (const m of next.messages) {
+        if (m.senderId !== participant.participantId && m.receipts[participant.participantId] === 'sent') {
+          socket.emit(INCIDENT_EVENTS.MESSAGE_DELIVERED, { messageId: m.id });
+        }
+      }
+    });
+
+    socket.on(INCIDENT_EVENTS.MESSAGE_NEW, (msg: IncidentMessage) => {
+      setIncident((prev) => {
+        if (!prev) return prev;
+        if (prev.messages.some((m) => m.id === msg.id)) return prev;
+        return { ...prev, messages: [...prev.messages, msg] };
+      });
+      if (msg.senderId !== participant.participantId) {
+        // Show large banner and mark as DELIVERED (not seen).
+        setBannerMessage(msg);
+        socket.emit(INCIDENT_EVENTS.MESSAGE_DELIVERED, { messageId: msg.id });
+        if (messagesOpenRef.current) {
+          socket.emit(INCIDENT_EVENTS.MESSAGE_SEEN, { messageId: msg.id });
+        }
+      }
+    });
+
+    socket.on(INCIDENT_EVENTS.MESSAGE_RECEIPT, (updated: IncidentMessage) => {
+      setIncident((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          messages: prev.messages.map((m) => (m.id === updated.id ? updated : m)),
+        };
+      });
     });
 
     socket.on(INCIDENT_EVENTS.ENDED, () => {
@@ -445,9 +586,8 @@ export function IncidentPage() {
     return () => {
       teardownLiveAccess();
     };
-  }, [phase, participant, token, markEnded, teardownLiveAccess, runTimeSync]);
+  }, [phase, participant, token, markEnded, teardownLiveAccess, runTimeSync, sendPendingOverSocket]);
 
-  // Subscribe to all drone attributes
   useEffect(() => {
     const socket = socketRef.current;
     if (!socket || phase !== 'active' || !participant) return;
@@ -474,7 +614,6 @@ export function IncidentPage() {
     }
   }, [devices, phase, participant]);
 
-  // Ask for browser location ONLY AFTER joining (or emit fake location when enabled)
   useEffect(() => {
     if (phase !== 'active' || !participant || !viewerConnected || pauseLocation) return;
 
@@ -602,6 +741,124 @@ export function IncidentPage() {
     }
   };
 
+  const handleMapClick = useCallback(
+    (pt: LatLng) => {
+      const socket = socketRef.current;
+      if (!socket?.connected) {
+        setAnnError('Reconnect to edit map annotations.');
+        return;
+      }
+      if (mapMode === 'pin') {
+        const label = annLabel.trim() || 'Pin';
+        socket.emit(
+          INCIDENT_EVENTS.ANNOTATION_UPSERT,
+          { kind: 'pin', label, points: [pt] },
+          (res: { ok: boolean; error?: string }) => {
+            if (!res?.ok) setAnnError(res?.error ?? 'Could not place pin');
+            else {
+              setAnnError(null);
+              setAnnLabel('');
+              setMapMode('view');
+            }
+          },
+        );
+      } else if (mapMode === 'move' && movingAnnotationId) {
+        socket.emit(
+          INCIDENT_EVENTS.ANNOTATION_UPSERT,
+          { id: movingAnnotationId, points: [pt] },
+          (res: { ok: boolean; error?: string }) => {
+            if (!res?.ok) setAnnError(res?.error ?? 'Could not move pin');
+            else {
+              setAnnError(null);
+              setMovingAnnotationId(null);
+              setMapMode('view');
+            }
+          },
+        );
+      } else if (mapMode === 'area') {
+        setDraftPoints((prev) => [...prev, pt]);
+      }
+    },
+    [mapMode, annLabel, movingAnnotationId],
+  );
+
+  const handleFinishArea = () => {
+    const socket = socketRef.current;
+    if (!socket?.connected || draftPoints.length < 3) return;
+    const label = annLabel.trim() || 'Area';
+    socket.emit(
+      INCIDENT_EVENTS.ANNOTATION_UPSERT,
+      { kind: 'area', label, points: draftPoints },
+      (res: { ok: boolean; error?: string }) => {
+        if (!res?.ok) setAnnError(res?.error ?? 'Could not save area');
+        else {
+          setAnnError(null);
+          setAnnLabel('');
+          setDraftPoints([]);
+          setMapMode('view');
+        }
+      },
+    );
+  };
+
+  const handleRemoveAnnotation = (id: string) => {
+    const socket = socketRef.current;
+    if (!socket?.connected) return;
+    socket.emit(INCIDENT_EVENTS.ANNOTATION_REMOVE, { id });
+  };
+
+  const handlePhotoChange = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setMsgPhotoError(null);
+    try {
+      const shrunk = await shrinkPhotoToDataUrl(file);
+      setMsgPhoto(shrunk);
+    } catch (err) {
+      setMsgPhoto(null);
+      setMsgPhotoError((err as Error).message);
+    }
+  };
+
+  const handleSendMessage = (e: FormEvent) => {
+    e.preventDefault();
+    const text = msgText.trim();
+    if (!text && !msgPhoto) return;
+
+    const pending: PendingOutgoingMessage = {
+      clientMessageId: makeUuid(),
+      recipientIds: [...msgRecipients],
+      text,
+      photoDataUrl: msgPhoto,
+      createdAt: Date.now(),
+    };
+
+    setOutbox((prev) => [...prev, pending]);
+    setMsgText('');
+    setMsgPhoto(null);
+    setMsgPhotoError(null);
+
+    const socket = socketRef.current;
+    if (socket?.connected) {
+      sendPendingOverSocket(socket, pending);
+    }
+  };
+
+  const handleToggleRecipient = (id: string) => {
+    setMsgRecipients((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  };
+
+  const handleViewMessages = () => {
+    setMessagesOpen(true);
+    if (incident) markVisibleMessagesSeen(incident.messages);
+    if (bannerMessage) {
+      socketRef.current?.emit(INCIDENT_EVENTS.MESSAGE_SEEN, { messageId: bannerMessage.id });
+      setBannerMessage(null);
+    }
+    messagesSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
+
   const handleNudge = () => {
     const lat = Number(fakeLat);
     const lng = Number(fakeLng);
@@ -671,7 +928,6 @@ export function IncidentPage() {
   const selectedDroneRemoved = !!selectedDrone && !activeDroneIds.has(selectedDrone.id);
   const selectedFeed = selectedDrone ? feeds[selectedDrone.id] : undefined;
 
-  // Freshness for each of the 5 selected-drone sections
   const stateReceivedAt = selectedFeed?.flight_status?.receivedAt ?? selectedFeed?.heartbeat?.receivedAt;
   const stateFreshness = getFreshnessState({
     receivedAt: stateReceivedAt,
@@ -730,8 +986,32 @@ export function IncidentPage() {
     [selectedFeed?.global_position?.payload],
   );
 
+  const otherParticipants = incident
+    ? incident.participants.filter((p) => p.id !== participant?.participantId)
+    : [];
+
   return (
     <div className="incident-page">
+      {bannerMessage && (
+        <div className="incident-message-banner" role="alert" data-testid="incoming-message-banner">
+          <div className="incident-banner-content">
+            <strong>
+              {bannerMessage.senderName}
+              {bannerMessage.recipientIds.length > 0 ? ' (private)' : ' (everyone)'}
+            </strong>
+            <span>{bannerMessage.text || 'Sent a photo'}</span>
+          </div>
+          <div className="incident-banner-actions">
+            <button type="button" className="btn btn-primary btn-small" onClick={handleViewMessages}>
+              View
+            </button>
+            <button type="button" className="btn btn-small" onClick={() => setBannerMessage(null)}>
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
+
       <header className="cockpit-top">
         <div className="brand">
           <Link to="/" className="incident-back">FlytBase Cockpit</Link>
@@ -821,10 +1101,244 @@ export function IncidentPage() {
                     <div className="panel-title">
                       <h2>Incident map</h2>
                       <span className="muted" style={{ fontSize: 11 }}>
-                        offset {Math.round(clockSync.offsetMs)}ms (rtt {Number.isFinite(clockSync.bestRttMs) ? `${Math.round(clockSync.bestRttMs)}ms` : '—'})
+                        offset {Math.round(clockSync.offsetMs)}ms
                       </span>
                     </div>
-                    <IncidentMap markers={mapMarkers} drones={mapDrones} />
+                    <IncidentMap
+                      markers={mapMarkers}
+                      drones={mapDrones}
+                      annotations={incident.annotations}
+                      draftPoints={draftPoints}
+                      interactive={mapMode !== 'view'}
+                      onMapClick={handleMapClick}
+                    />
+                    <div className="incident-ann-toolbar">
+                      <input
+                        type="text"
+                        className="incident-input"
+                        placeholder="Pin or area label"
+                        maxLength={80}
+                        value={annLabel}
+                        onChange={(e) => setAnnLabel(e.target.value)}
+                      />
+                      <button
+                        type="button"
+                        className={`btn btn-small ${mapMode === 'pin' ? 'btn-primary' : ''}`}
+                        onClick={() => {
+                          setDraftPoints([]);
+                          setMovingAnnotationId(null);
+                          setMapMode((m) => (m === 'pin' ? 'view' : 'pin'));
+                        }}
+                      >
+                        Place pin
+                      </button>
+                      <button
+                        type="button"
+                        className={`btn btn-small ${mapMode === 'area' ? 'btn-primary' : ''}`}
+                        onClick={() => {
+                          setDraftPoints([]);
+                          setMovingAnnotationId(null);
+                          setMapMode((m) => (m === 'area' ? 'view' : 'area'));
+                        }}
+                      >
+                        Draw area
+                      </button>
+                      {mapMode === 'area' && (
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-small"
+                          disabled={draftPoints.length < 3}
+                          onClick={handleFinishArea}
+                        >
+                          Finish ({draftPoints.length})
+                        </button>
+                      )}
+                      {mapMode !== 'view' && (
+                        <button
+                          type="button"
+                          className="btn btn-small"
+                          onClick={() => {
+                            setDraftPoints([]);
+                            setMovingAnnotationId(null);
+                            setMapMode('view');
+                          }}
+                        >
+                          Cancel
+                        </button>
+                      )}
+                    </div>
+                    {mapMode === 'pin' && <p className="incident-note muted">Tap the map to place the pin.</p>}
+                    {mapMode === 'move' && <p className="incident-note muted">Tap the map to move the pin.</p>}
+                    {mapMode === 'area' && (
+                      <p className="incident-note muted">Tap 3 or more points on the map, then tap Finish.</p>
+                    )}
+                    {annError && <p className="incident-error">{annError}</p>}
+
+                    {incident.annotations.length > 0 && (
+                      <ul className="incident-list" style={{ marginTop: 8 }}>
+                        {incident.annotations.map((a) => (
+                          <li key={a.id} className="incident-row">
+                            <div className="incident-person">
+                              <span>{a.label} ({a.kind} · v{a.version})</span>
+                              <span className="muted incident-age">by {a.updatedByName}</span>
+                            </div>
+                            <div className="incident-badges">
+                              {a.kind === 'pin' && (
+                                <button
+                                  type="button"
+                                  className="btn btn-small"
+                                  onClick={() => {
+                                    setMovingAnnotationId(a.id);
+                                    setMapMode('move');
+                                  }}
+                                >
+                                  Move
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="btn btn-small btn-danger"
+                                onClick={() => handleRemoveAnnotation(a.id)}
+                              >
+                                Remove
+                              </button>
+                            </div>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+
+                    {incident.annotationHistory.length > 0 && (
+                      <details className="incident-history">
+                        <summary className="muted">Annotation history ({incident.annotationHistory.length})</summary>
+                        <ul className="incident-list" style={{ marginTop: 6 }}>
+                          {incident.annotationHistory.map((h, i) => (
+                            <li key={`${h.id}-${h.version}-${i}`} className="incident-row">
+                              <span className="incident-age">
+                                {h.kind} "{h.label}" v{h.version}{h.removed ? ' (removed)' : ''}
+                              </span>
+                              <span className="muted incident-age">{h.updatedByName}</span>
+                            </li>
+                          ))}
+                        </ul>
+                      </details>
+                    )}
+                  </div>
+
+                  <div className="panel" ref={messagesSectionRef} onClick={() => {
+                    setMessagesOpen(true);
+                    markVisibleMessagesSeen(incident.messages);
+                  }}>
+                    <div className="panel-title">
+                      <h2>Messages &amp; photos</h2>
+                      <button
+                        type="button"
+                        className="btn btn-small"
+                        onClick={() => {
+                          setMessagesOpen(true);
+                          markVisibleMessagesSeen(incident.messages);
+                        }}
+                      >
+                        Mark seen
+                      </button>
+                    </div>
+
+                    {otherParticipants.length > 0 && (
+                      <div className="incident-recipients">
+                        <span className="muted" style={{ fontSize: 11 }}>
+                          To: {msgRecipients.length === 0 ? 'Everyone' : `${msgRecipients.length} selected`}
+                        </span>
+                        <div className="incident-recipient-chips">
+                          <button
+                            type="button"
+                            className={`btn btn-small ${msgRecipients.length === 0 ? 'btn-primary' : ''}`}
+                            onClick={() => setMsgRecipients([])}
+                          >
+                            Everyone
+                          </button>
+                          {otherParticipants.map((p) => (
+                            <button
+                              key={p.id}
+                              type="button"
+                              className={`btn btn-small ${msgRecipients.includes(p.id) ? 'btn-primary' : ''}`}
+                              onClick={() => handleToggleRecipient(p.id)}
+                            >
+                              {p.name}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    <form className="incident-msg-form" onSubmit={handleSendMessage}>
+                      <input
+                        type="text"
+                        className="incident-input"
+                        placeholder="Short message…"
+                        maxLength={MESSAGE_LIMITS.MAX_TEXT_LENGTH}
+                        value={msgText}
+                        onChange={(e) => setMsgText(e.target.value)}
+                      />
+                      <label className="btn btn-small incident-file-btn">
+                        Photo
+                        <input type="file" accept="image/*" onChange={handlePhotoChange} hidden />
+                      </label>
+                      <button
+                        type="submit"
+                        className="btn btn-primary btn-small"
+                        disabled={!msgText.trim() && !msgPhoto}
+                      >
+                        Send
+                      </button>
+                    </form>
+                    {msgPhoto && (
+                      <div className="incident-photo-preview">
+                        <img src={msgPhoto} alt="Ready to send" />
+                        <button type="button" className="btn btn-small" onClick={() => setMsgPhoto(null)}>
+                          Remove
+                        </button>
+                      </div>
+                    )}
+                    {msgPhotoError && <p className="incident-error">{msgPhotoError}</p>}
+
+                    <ul className="incident-msg-list">
+                      {incident.messages.map((m) => {
+                        const mine = m.senderId === participant.participantId;
+                        const receipt = summarizeReceipt(m.receipts);
+                        return (
+                          <li key={m.id} className={`incident-msg-item ${mine ? 'mine' : ''}`}>
+                            <div className="incident-msg-head">
+                              <strong>
+                                {m.senderName}
+                                {m.recipientIds.length > 0 ? ' · private' : ' · everyone'}
+                              </strong>
+                              <span className="muted incident-age">{formatTime(m.createdAt)}</span>
+                            </div>
+                            {m.text && <p className="incident-msg-text">{m.text}</p>}
+                            {m.photoDataUrl && <img src={m.photoDataUrl} alt="Shared" className="incident-msg-photo" />}
+                            {mine && (
+                              <div className="incident-msg-receipt">
+                                <span className={`badge badge-status-${receipt === 'seen' ? 'live' : receipt === 'delivered' ? 'delayed' : 'unavailable'}`}>
+                                  {receipt}
+                                </span>
+                              </div>
+                            )}
+                          </li>
+                        );
+                      })}
+                      {outbox.map((pending) => (
+                        <li key={pending.clientMessageId} className="incident-msg-item mine pending">
+                          <div className="incident-msg-head">
+                            <strong>You{pending.recipientIds.length > 0 ? ' · private' : ' · everyone'}</strong>
+                            <span className="badge badge-status-disconnected">
+                              {pending.error ? pending.error : 'not sent'}
+                            </span>
+                          </div>
+                          {pending.text && <p className="incident-msg-text">{pending.text}</p>}
+                          {pending.photoDataUrl && <img src={pending.photoDataUrl} alt="Queued" className="incident-msg-photo" />}
+                        </li>
+                      ))}
+                    </ul>
                   </div>
 
                   <div className="panel">

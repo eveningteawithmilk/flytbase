@@ -238,7 +238,56 @@ export type IncidentEventType =
   | 'drone_status'
   | 'drone_position'
   | 'drone_alert'
+  | 'annotation_added'
+  | 'annotation_moved'
+  | 'annotation_removed'
+  | 'message_sent'
   | 'ended';
+
+export type AnnotationKind = 'pin' | 'area';
+
+export interface IncidentAnnotation {
+  id: string;
+  kind: AnnotationKind;
+  label: string;
+  /** 1 point for pin, 3+ points for area. */
+  points: import('./location.js').LatLng[];
+  version: number;
+  removed: boolean;
+  createdById: string;
+  createdByName: string;
+  updatedById: string;
+  updatedByName: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type MessageReceiptStatus = 'sent' | 'delivered' | 'seen';
+
+export interface IncidentMessage {
+  id: string;
+  clientMessageId: string;
+  senderId: string;
+  senderName: string;
+  /** Empty array means broadcast to everyone; non-empty means private to those participant IDs. */
+  recipientIds: string[];
+  text: string;
+  /** Resized JPEG/PNG/WebP data URL, or null when text-only. */
+  photoDataUrl: string | null;
+  createdAt: number;
+  /** Delivery status keyed by recipient participantId. */
+  receipts: Record<string, MessageReceiptStatus>;
+}
+
+export const MESSAGE_LIMITS = {
+  MAX_TEXT_LENGTH: 500,
+  /** Target size on the client after shrinking on canvas. */
+  TARGET_PHOTO_BYTES: 200 * 1024,
+  /** Hard server-side limit (bytes of photoDataUrl string) before rejecting without dropping the socket. */
+  MAX_PHOTO_DATA_URL_BYTES: 350 * 1024,
+  /** Explicit Socket.IO maxHttpBufferSize so oversized payloads do not silently disconnect clients. */
+  SOCKET_MAX_HTTP_BUFFER_BYTES: 1024 * 1024,
+} as const;
 
 export interface IncidentEvent {
   seq: number;
@@ -250,6 +299,8 @@ export interface IncidentEvent {
   message?: string;
   location?: import('./location.js').IncidentLocationEventData;
   reason?: string;
+  annotation?: IncidentAnnotation;
+  chatMessage?: IncidentMessage;
 }
 
 export interface IncidentTelemetryMessage {
@@ -278,6 +329,12 @@ export interface IncidentInfo {
   serverTime: number;
   simulatorConnected: boolean;
   participants: IncidentParticipant[];
+  /** Active (non-removed) annotations at their latest version. */
+  annotations: IncidentAnnotation[];
+  /** All annotation versions including earlier and removed versions for review. */
+  annotationHistory: IncidentAnnotation[];
+  /** Messages visible to the requesting viewer (broadcast only for unauthenticated GET). */
+  messages: IncidentMessage[];
   events: IncidentEvent[];
 }
 
@@ -305,6 +362,13 @@ export const INCIDENT_EVENTS = {
   LOCATION: 'incident:location',
   LOCATION_UNAVAILABLE: 'incident:location_unavailable',
   TIME_SYNC: 'incident:time_sync',
+  ANNOTATION_UPSERT: 'incident:annotation_upsert',
+  ANNOTATION_REMOVE: 'incident:annotation_remove',
+  MESSAGE_SEND: 'incident:message_send',
+  MESSAGE_NEW: 'incident:message_new',
+  MESSAGE_DELIVERED: 'incident:message_delivered',
+  MESSAGE_SEEN: 'incident:message_seen',
+  MESSAGE_RECEIPT: 'incident:message_receipt',
   SUBSCRIBE: 'Subscribe',
   UNSUBSCRIBE: 'Unsubscribe',
 } as const;

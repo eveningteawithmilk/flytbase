@@ -1,16 +1,21 @@
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { LOCATION_THRESHOLDS, movedMeaningfully } from '@cockpit/protocol';
+import { LOCATION_THRESHOLDS, MESSAGE_LIMITS, movedMeaningfully } from '@cockpit/protocol';
 import type {
+  AnnotationKind,
   CreateIncidentResponse,
+  IncidentAnnotation,
   IncidentEvent,
   IncidentEventType,
   IncidentInfo,
   IncidentLocationEventData,
+  IncidentMessage,
   IncidentParticipant,
   IncidentStatus,
+  LatLng,
   LocationStatus,
   LocationUnavailablePayload,
   LocationUpdatePayload,
+  MessageReceiptStatus,
   ParticipantLocation,
   ParticipantStatus,
 } from '@cockpit/protocol';
@@ -59,10 +64,25 @@ interface IncidentRecord {
   nextSeq: number;
   participants: Map<string, ParticipantRecord>;
   clientKeys: Map<string, string>;
+  annotations: Map<string, IncidentAnnotation>;
+  annotationHistory: IncidentAnnotation[];
+  messages: IncidentMessage[];
+  messageById: Map<string, IncidentMessage>;
+  /** Keyed by `${senderId}:${clientMessageId}` to prevent duplicates on retry/reconnect. */
+  clientMessageIds: Map<string, string>;
   events: IncidentEvent[];
 }
 
-export type IncidentError = 'not_found' | 'ended' | 'unauthorized' | 'invalid_name' | 'left' | 'invalid_location';
+export type IncidentError =
+  | 'not_found'
+  | 'ended'
+  | 'unauthorized'
+  | 'invalid_name'
+  | 'left'
+  | 'invalid_location'
+  | 'invalid_annotation'
+  | 'invalid_message'
+  | 'photo_too_large';
 
 export type IncidentResult<T> = { ok: true } & T | { ok: false; reason: IncidentError };
 
@@ -106,6 +126,11 @@ export class IncidentStore {
       nextSeq: 1,
       participants: new Map(),
       clientKeys: new Map(),
+      annotations: new Map(),
+      annotationHistory: [],
+      messages: [],
+      messageById: new Map(),
+      clientMessageIds: new Map(),
       events: [],
     };
     this.appendEvent(record, 'created', now);
@@ -113,11 +138,23 @@ export class IncidentStore {
     return { shareToken, ownerToken, incident: this.snapshot(record) };
   }
 
-  get(shareToken: string): IncidentResult<{ incident: IncidentInfo }> {
+  get(shareToken: string, viewerId?: string): IncidentResult<{ incident: IncidentInfo }> {
     const record = this.incidents.get(shareToken);
     if (!record) return { ok: false, reason: 'not_found' };
     if (record.status === 'ended') return { ok: false, reason: 'ended' };
-    return { ok: true, incident: this.snapshot(record) };
+    return { ok: true, incident: this.snapshot(record, Date.now(), viewerId) };
+  }
+
+  getParticipantIds(shareToken: string): string[] {
+    const record = this.incidents.get(shareToken);
+    if (!record) return [];
+    return Array.from(record.participants.keys());
+  }
+
+  snapshotForViewer(shareToken: string, viewerId?: string, now = Date.now()): IncidentInfo | null {
+    const record = this.incidents.get(shareToken);
+    if (!record) return null;
+    return this.snapshot(record, now, viewerId);
   }
 
   isActive(shareToken: string): boolean {
@@ -519,12 +556,287 @@ export class IncidentStore {
     return undefined;
   }
 
+  upsertAnnotation(
+    shareToken: string,
+    participantId: string,
+    input: { id?: unknown; kind?: unknown; label?: unknown; points?: unknown },
+    now = Date.now(),
+  ): IncidentResult<{ annotation: IncidentAnnotation; incident: IncidentInfo }> {
+    const record = this.incidents.get(shareToken);
+    if (!record) return { ok: false, reason: 'not_found' };
+    if (record.status === 'ended') return { ok: false, reason: 'ended' };
+
+    const participant = record.participants.get(participantId);
+    if (!participant) return { ok: false, reason: 'unauthorized' };
+    if (participant.status === 'left') return { ok: false, reason: 'left' };
+
+    const existing = typeof input.id === 'string' ? record.annotations.get(input.id) : undefined;
+    const kind: AnnotationKind | null = existing
+      ? existing.kind
+      : input.kind === 'pin' || input.kind === 'area'
+        ? input.kind
+        : null;
+    if (!kind) return { ok: false, reason: 'invalid_annotation' };
+
+    const label = typeof input.label === 'string' ? input.label.trim().slice(0, 80) : existing?.label ?? '';
+    if (!label) return { ok: false, reason: 'invalid_annotation' };
+
+    if (!Array.isArray(input.points)) return { ok: false, reason: 'invalid_annotation' };
+    const points: LatLng[] = [];
+    for (const pt of input.points) {
+      if (
+        !pt ||
+        typeof pt !== 'object' ||
+        typeof (pt as LatLng).latitude !== 'number' ||
+        typeof (pt as LatLng).longitude !== 'number' ||
+        !Number.isFinite((pt as LatLng).latitude) ||
+        !Number.isFinite((pt as LatLng).longitude) ||
+        (pt as LatLng).latitude < -90 ||
+        (pt as LatLng).latitude > 90 ||
+        (pt as LatLng).longitude < -180 ||
+        (pt as LatLng).longitude > 180
+      ) {
+        return { ok: false, reason: 'invalid_annotation' };
+      }
+      points.push({ latitude: (pt as LatLng).latitude, longitude: (pt as LatLng).longitude });
+    }
+    if ((kind === 'pin' && points.length !== 1) || (kind === 'area' && points.length < 3)) {
+      return { ok: false, reason: 'invalid_annotation' };
+    }
+
+    const annotation: IncidentAnnotation = existing
+      ? {
+          ...existing,
+          label,
+          points,
+          version: existing.version + 1,
+          removed: false,
+          updatedById: participant.id,
+          updatedByName: participant.name,
+          updatedAt: now,
+        }
+      : {
+          id: typeof input.id === 'string' && input.id.trim().length > 0 ? input.id.trim() : randomUUID(),
+          kind,
+          label,
+          points,
+          version: 1,
+          removed: false,
+          createdById: participant.id,
+          createdByName: participant.name,
+          updatedById: participant.id,
+          updatedByName: participant.name,
+          createdAt: now,
+          updatedAt: now,
+        };
+
+    record.annotations.set(annotation.id, annotation);
+    record.annotationHistory.push(cloneAnnotation(annotation));
+    this.appendEvent(
+      record,
+      existing ? 'annotation_moved' : 'annotation_added',
+      now,
+      participant,
+      {
+        message: `${kind} "${label}" v${annotation.version}`,
+        location: points[0],
+        annotation: cloneAnnotation(annotation),
+      },
+    );
+
+    return { ok: true, annotation: cloneAnnotation(annotation), incident: this.snapshot(record, now) };
+  }
+
+  removeAnnotation(
+    shareToken: string,
+    participantId: string,
+    annotationId: string,
+    now = Date.now(),
+  ): IncidentResult<{ annotation: IncidentAnnotation; incident: IncidentInfo }> {
+    const record = this.incidents.get(shareToken);
+    if (!record) return { ok: false, reason: 'not_found' };
+    if (record.status === 'ended') return { ok: false, reason: 'ended' };
+
+    const participant = record.participants.get(participantId);
+    if (!participant) return { ok: false, reason: 'unauthorized' };
+    if (participant.status === 'left') return { ok: false, reason: 'left' };
+
+    const existing = record.annotations.get(annotationId);
+    if (!existing) return { ok: false, reason: 'invalid_annotation' };
+
+    const removedVersion: IncidentAnnotation = {
+      ...existing,
+      version: existing.version + 1,
+      removed: true,
+      updatedById: participant.id,
+      updatedByName: participant.name,
+      updatedAt: now,
+    };
+
+    record.annotations.delete(annotationId);
+    record.annotationHistory.push(cloneAnnotation(removedVersion));
+    this.appendEvent(record, 'annotation_removed', now, participant, {
+      message: `${removedVersion.kind} "${removedVersion.label}" v${removedVersion.version}`,
+      location: removedVersion.points[0],
+      annotation: cloneAnnotation(removedVersion),
+    });
+
+    return { ok: true, annotation: cloneAnnotation(removedVersion), incident: this.snapshot(record, now) };
+  }
+
+  sendMessage(
+    shareToken: string,
+    participantId: string,
+    input: {
+      clientMessageId?: unknown;
+      recipientIds?: unknown;
+      text?: unknown;
+      photoDataUrl?: unknown;
+    },
+    now = Date.now(),
+  ): IncidentResult<{ message: IncidentMessage; created: boolean; audience: string[] | null }> {
+    const record = this.incidents.get(shareToken);
+    if (!record) return { ok: false, reason: 'not_found' };
+    if (record.status === 'ended') return { ok: false, reason: 'ended' };
+
+    const participant = record.participants.get(participantId);
+    if (!participant) return { ok: false, reason: 'unauthorized' };
+    if (participant.status === 'left') return { ok: false, reason: 'left' };
+
+    const clientMessageId =
+      typeof input.clientMessageId === 'string' && input.clientMessageId.trim().length > 0
+        ? input.clientMessageId.trim().slice(0, 128)
+        : randomUUID();
+    const dedupeKey = `${participant.id}:${clientMessageId}`;
+    const existingId = record.clientMessageIds.get(dedupeKey);
+    if (existingId) {
+      const existing = record.messageById.get(existingId);
+      if (existing) {
+        const audience =
+          existing.recipientIds.length === 0
+            ? null
+            : Array.from(new Set([existing.senderId, ...existing.recipientIds]));
+        return { ok: true, message: cloneMessage(existing), created: false, audience };
+      }
+    }
+
+    const text = typeof input.text === 'string' ? input.text.trim() : '';
+    if (text.length > MESSAGE_LIMITS.MAX_TEXT_LENGTH) return { ok: false, reason: 'invalid_message' };
+
+    let photoDataUrl: string | null = null;
+    if (typeof input.photoDataUrl === 'string' && input.photoDataUrl.length > 0) {
+      if (!input.photoDataUrl.startsWith('data:image/')) return { ok: false, reason: 'invalid_message' };
+      if (Buffer.byteLength(input.photoDataUrl, 'utf8') > MESSAGE_LIMITS.MAX_PHOTO_DATA_URL_BYTES) {
+        return { ok: false, reason: 'photo_too_large' };
+      }
+      photoDataUrl = input.photoDataUrl;
+    }
+
+    if (!text && !photoDataUrl) return { ok: false, reason: 'invalid_message' };
+
+    const recipientIds: string[] = [];
+    if (Array.isArray(input.recipientIds)) {
+      const seen = new Set<string>();
+      for (const rawId of input.recipientIds) {
+        if (typeof rawId !== 'string') continue;
+        if (!record.participants.has(rawId)) continue;
+        if (rawId === participant.id || seen.has(rawId)) continue;
+        seen.add(rawId);
+        recipientIds.push(rawId);
+      }
+      if (input.recipientIds.length > 0 && recipientIds.length === 0) {
+        return { ok: false, reason: 'invalid_message' };
+      }
+    }
+
+    const receipts: Record<string, MessageReceiptStatus> = {};
+    if (recipientIds.length === 0) {
+      for (const other of record.participants.values()) {
+        if (other.id !== participant.id) receipts[other.id] = 'sent';
+      }
+    } else {
+      for (const rid of recipientIds) {
+        receipts[rid] = 'sent';
+      }
+    }
+
+    const message: IncidentMessage = {
+      id: randomUUID(),
+      clientMessageId,
+      senderId: participant.id,
+      senderName: participant.name,
+      recipientIds,
+      text,
+      photoDataUrl,
+      createdAt: now,
+      receipts,
+    };
+
+    record.messages.push(message);
+    record.messageById.set(message.id, message);
+    record.clientMessageIds.set(dedupeKey, message.id);
+
+    this.appendEvent(record, 'message_sent', now, participant, {
+      message: text || (photoDataUrl ? '[photo]' : ''),
+      reason: recipientIds.length === 0 ? 'broadcast' : 'private',
+      chatMessage: cloneMessage(message),
+    });
+
+    const audience = recipientIds.length === 0 ? null : [participant.id, ...recipientIds];
+    return { ok: true, message: cloneMessage(message), created: true, audience };
+  }
+
+  markMessageReceipt(
+    shareToken: string,
+    participantId: string,
+    messageId: string,
+    status: 'delivered' | 'seen',
+  ): IncidentResult<{ message: IncidentMessage; changed: boolean; audience: string[] | null }> {
+    const record = this.incidents.get(shareToken);
+    if (!record) return { ok: false, reason: 'not_found' };
+    if (record.status === 'ended') return { ok: false, reason: 'ended' };
+
+    const participant = record.participants.get(participantId);
+    if (!participant) return { ok: false, reason: 'unauthorized' };
+    if (participant.status === 'left') return { ok: false, reason: 'left' };
+
+    const msg = record.messageById.get(messageId);
+    if (!msg) return { ok: false, reason: 'invalid_message' };
+    if (msg.senderId === participant.id) {
+      const audience = msg.recipientIds.length === 0 ? null : [msg.senderId, ...msg.recipientIds];
+      return { ok: true, message: cloneMessage(msg), changed: false, audience };
+    }
+
+    // Strict privacy: non-recipients cannot update receipts on a private message.
+    if (msg.recipientIds.length > 0 && !msg.recipientIds.includes(participant.id)) {
+      return { ok: false, reason: 'unauthorized' };
+    }
+
+    const current = msg.receipts[participant.id] ?? 'sent';
+    const rank: Record<MessageReceiptStatus, number> = { sent: 1, delivered: 2, seen: 3 };
+    let changed = false;
+    if (rank[status] > rank[current]) {
+      msg.receipts[participant.id] = status;
+      changed = true;
+    }
+
+    const audience = msg.recipientIds.length === 0 ? null : [msg.senderId, ...msg.recipientIds];
+    return { ok: true, message: cloneMessage(msg), changed, audience };
+  }
+
   private appendEvent(
     record: IncidentRecord,
     type: IncidentEventType,
     timestamp: number,
     participant?: ParticipantRecord,
-    extra?: { deviceId?: string; message?: string; location?: IncidentLocationEventData; reason?: string },
+    extra?: {
+      deviceId?: string;
+      message?: string;
+      location?: IncidentLocationEventData;
+      reason?: string;
+      annotation?: IncidentAnnotation;
+      chatMessage?: IncidentMessage;
+    },
   ): void {
     const event: IncidentEvent = {
       seq: record.nextSeq++,
@@ -535,11 +847,19 @@ export class IncidentStore {
       ...(extra?.message ? { message: extra.message } : {}),
       ...(extra?.location ? { location: { ...extra.location } } : {}),
       ...(extra?.reason ? { reason: extra.reason } : {}),
+      ...(extra?.annotation ? { annotation: cloneAnnotation(extra.annotation) } : {}),
+      ...(extra?.chatMessage ? { chatMessage: cloneMessage(extra.chatMessage) } : {}),
     };
     record.events.push(event);
   }
 
-  private snapshot(record: IncidentRecord, serverTime = Date.now()): IncidentInfo {
+  private canViewMessage(msg: IncidentMessage, viewerId?: string): boolean {
+    if (msg.recipientIds.length === 0) return true;
+    if (!viewerId) return false;
+    return msg.senderId === viewerId || msg.recipientIds.includes(viewerId);
+  }
+
+  private snapshot(record: IncidentRecord, serverTime = Date.now(), viewerId?: string): IncidentInfo {
     const participants: IncidentParticipant[] = Array.from(record.participants.values()).map((p) => ({
       id: p.id,
       name: p.name,
@@ -550,6 +870,20 @@ export class IncidentStore {
       ...(p.locationUnavailableReason ? { locationUnavailableReason: p.locationUnavailableReason } : {}),
       location: p.location ? { ...p.location } : null,
     }));
+    const visibleMessages = record.messages
+      .filter((m) => this.canViewMessage(m, viewerId))
+      .map(cloneMessage);
+    const visibleEvents = record.events
+      .filter((e) => {
+        if (e.type !== 'message_sent' || !e.chatMessage) return true;
+        return this.canViewMessage(e.chatMessage, viewerId);
+      })
+      .map((e) => ({
+        ...e,
+        ...(e.location ? { location: { ...e.location } } : {}),
+        ...(e.annotation ? { annotation: cloneAnnotation(e.annotation) } : {}),
+        ...(e.chatMessage ? { chatMessage: cloneMessage(e.chatMessage) } : {}),
+      }));
     return {
       shareToken: record.shareToken,
       status: record.status,
@@ -558,10 +892,22 @@ export class IncidentStore {
       serverTime,
       simulatorConnected: this.simulatorConnected,
       participants,
-      events: record.events.map((e) => ({
-        ...e,
-        ...(e.location ? { location: { ...e.location } } : {}),
-      })),
+      annotations: Array.from(record.annotations.values()).map(cloneAnnotation),
+      annotationHistory: record.annotationHistory.map(cloneAnnotation),
+      messages: visibleMessages,
+      events: visibleEvents,
     };
   }
+}
+
+function cloneAnnotation(a: IncidentAnnotation): IncidentAnnotation {
+  return { ...a, points: a.points.map((p) => ({ ...p })) };
+}
+
+function cloneMessage(m: IncidentMessage): IncidentMessage {
+  return {
+    ...m,
+    recipientIds: [...m.recipientIds],
+    receipts: { ...m.receipts },
+  };
 }

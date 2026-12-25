@@ -1,10 +1,12 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import request from 'supertest';
 import { io as ioc, type Socket } from 'socket.io-client';
-import { INCIDENT_EVENTS, getFreshnessState, getLocationState, topic } from '@cockpit/protocol';
+import { INCIDENT_EVENTS, MESSAGE_LIMITS, getFreshnessState, getLocationState, topic } from '@cockpit/protocol';
 import type {
   CreateIncidentResponse,
+  IncidentAnnotation,
   IncidentInfo,
+  IncidentMessage,
   IncidentTelemetryMessage,
   JoinIncidentResponse,
   TimeSyncResponse,
@@ -531,5 +533,198 @@ describe('incidents', () => {
     expect(afterSimOff.events.some((e) => e.type === 'simulator_status' && e.reason === 'disconnected')).toBe(true);
 
     viewer.close();
+  });
+
+  it('versions and preserves map annotations (pins & areas) when moved or removed', async () => {
+    const created = (await request(app.app).post('/api/incidents')).body as CreateIncidentResponse;
+    const { shareToken } = created;
+    const aliceJoin = (
+      await request(app.app)
+        .post(`/api/incidents/${shareToken}/join`)
+        .send({ name: 'Alice', clientKey: 'ann-alice' })
+    ).body as JoinIncidentResponse;
+    const alice = await connect({ shareToken, participantToken: aliceJoin.participantToken });
+
+    // Place a pin (v1)
+    const addPin = await new Promise<{ ok: boolean; annotation?: IncidentAnnotation }>((r) =>
+      alice.emit(
+        INCIDENT_EVENTS.ANNOTATION_UPSERT,
+        { kind: 'pin', label: 'Landing pad', points: [{ latitude: 18.52, longitude: 73.85 }] },
+        r,
+      ),
+    );
+    expect(addPin.ok).toBe(true);
+    const pinId = addPin.annotation!.id;
+    expect(addPin.annotation!.version).toBe(1);
+
+    // Move the pin (v2) — active list must only have v2, history must keep v1 & v2
+    const movePin = await new Promise<{ ok: boolean; annotation?: IncidentAnnotation }>((r) =>
+      alice.emit(
+        INCIDENT_EVENTS.ANNOTATION_UPSERT,
+        { id: pinId, points: [{ latitude: 18.525, longitude: 73.855 }] },
+        r,
+      ),
+    );
+    expect(movePin.ok).toBe(true);
+    expect(movePin.annotation!.version).toBe(2);
+
+    // Draw an area (v1)
+    const addArea = await new Promise<{ ok: boolean; annotation?: IncidentAnnotation }>((r) =>
+      alice.emit(
+        INCIDENT_EVENTS.ANNOTATION_UPSERT,
+        {
+          kind: 'area',
+          label: 'Search zone',
+          points: [
+            { latitude: 18.52, longitude: 73.85 },
+            { latitude: 18.521, longitude: 73.85 },
+            { latitude: 18.521, longitude: 73.851 },
+          ],
+        },
+        r,
+      ),
+    );
+    expect(addArea.ok).toBe(true);
+
+    // Remove the pin (v3, removed: true)
+    const removePin = await new Promise<{ ok: boolean }>((r) =>
+      alice.emit(INCIDENT_EVENTS.ANNOTATION_REMOVE, { id: pinId }, r),
+    );
+    expect(removePin.ok).toBe(true);
+
+    const info = (await request(app.app).get(`/api/incidents/${shareToken}`)).body.incident as IncidentInfo;
+    expect(info.annotations.map((a) => a.id)).toEqual([addArea.annotation!.id]);
+    expect(info.annotationHistory.filter((a) => a.id === pinId).map((a) => [a.version, a.removed])).toEqual([
+      [1, false],
+      [2, false],
+      [3, true],
+    ]);
+    expect(info.events.some((e) => e.type === 'annotation_added')).toBe(true);
+    expect(info.events.some((e) => e.type === 'annotation_moved')).toBe(true);
+    expect(info.events.some((e) => e.type === 'annotation_removed')).toBe(true);
+
+    alice.close();
+  });
+
+  it('handles messages, oversized photos without disconnect, dedupe, receipts, late joiners, and strict privacy', async () => {
+    const created = (await request(app.app).post('/api/incidents')).body as CreateIncidentResponse;
+    const { shareToken } = created;
+
+    const aliceJoin = (
+      await request(app.app)
+        .post(`/api/incidents/${shareToken}/join`)
+        .send({ name: 'Alice', clientKey: 'msg-alice' })
+    ).body as JoinIncidentResponse;
+    const bobJoin = (
+      await request(app.app)
+        .post(`/api/incidents/${shareToken}/join`)
+        .send({ name: 'Bob', clientKey: 'msg-bob' })
+    ).body as JoinIncidentResponse;
+    const carolJoin = (
+      await request(app.app)
+        .post(`/api/incidents/${shareToken}/join`)
+        .send({ name: 'Carol', clientKey: 'msg-carol' })
+    ).body as JoinIncidentResponse;
+
+    const alice = await connect({ shareToken, participantToken: aliceJoin.participantToken });
+    const bob = await connect({ shareToken, participantToken: bobJoin.participantToken });
+    const carol = await connect({ shareToken, participantToken: carolJoin.participantToken });
+
+    // Oversized photo returns error WITHOUT dropping the socket
+    const bigPhoto = `data:image/jpeg;base64,${'A'.repeat(MESSAGE_LIMITS.MAX_PHOTO_DATA_URL_BYTES + 1024)}`;
+    const bigRes = await new Promise<{ ok: boolean; error?: string }>((r) =>
+      alice.emit(INCIDENT_EVENTS.MESSAGE_SEND, { clientMessageId: 'big-1', text: 'huge', photoDataUrl: bigPhoto }, r),
+    );
+    expect(bigRes.ok).toBe(false);
+    expect(bigRes.error).toBe('photo_too_large');
+    expect(alice.connected).toBe(true);
+
+    // Broadcast message + retry with SAME clientMessageId (no duplicate)
+    const bobGotBroadcast = waitForEvent<IncidentMessage>(bob, INCIDENT_EVENTS.MESSAGE_NEW, (m) => m.text === 'All hands');
+    const send1 = await new Promise<{ ok: boolean; message?: IncidentMessage }>((r) =>
+      alice.emit(
+        INCIDENT_EVENTS.MESSAGE_SEND,
+        { clientMessageId: 'retry-id-1', text: 'All hands', photoDataUrl: 'data:image/jpeg;base64,/9j/4AAQ' },
+        r,
+      ),
+    );
+    expect(send1.ok).toBe(true);
+    const bMsg = await bobGotBroadcast;
+    expect(bMsg.photoDataUrl).toBe('data:image/jpeg;base64,/9j/4AAQ');
+
+    const retry1 = await new Promise<{ ok: boolean; message?: IncidentMessage }>((r) =>
+      alice.emit(
+        INCIDENT_EVENTS.MESSAGE_SEND,
+        { clientMessageId: 'retry-id-1', text: 'All hands', photoDataUrl: 'data:image/jpeg;base64,/9j/4AAQ' },
+        r,
+      ),
+    );
+    expect(retry1.ok).toBe(true);
+    expect(retry1.message!.id).toBe(send1.message!.id);
+
+    // Delivery receipt: sent -> delivered -> seen
+    const aliceGotDelivered = waitForEvent<IncidentMessage>(
+      alice,
+      INCIDENT_EVENTS.MESSAGE_RECEIPT,
+      (m) => m.id === bMsg.id && m.receipts[bobJoin.participantId] === 'delivered',
+    );
+    bob.emit(INCIDENT_EVENTS.MESSAGE_DELIVERED, { messageId: bMsg.id });
+    await aliceGotDelivered;
+
+    const aliceGotSeen = waitForEvent<IncidentMessage>(
+      alice,
+      INCIDENT_EVENTS.MESSAGE_RECEIPT,
+      (m) => m.id === bMsg.id && m.receipts[bobJoin.participantId] === 'seen',
+    );
+    bob.emit(INCIDENT_EVENTS.MESSAGE_SEEN, { messageId: bMsg.id });
+    await aliceGotSeen;
+
+    // Private message from Alice to Bob: Carol MUST NOT receive it anywhere
+    let carolLeaked = false;
+    carol.on(INCIDENT_EVENTS.MESSAGE_NEW, (m: IncidentMessage) => {
+      if (m.text === 'Top secret') carolLeaked = true;
+    });
+    const bobGotPrivate = waitForEvent<IncidentMessage>(bob, INCIDENT_EVENTS.MESSAGE_NEW, (m) => m.text === 'Top secret');
+    const privRes = await new Promise<{ ok: boolean; message?: IncidentMessage }>((r) =>
+      alice.emit(
+        INCIDENT_EVENTS.MESSAGE_SEND,
+        {
+          clientMessageId: 'priv-1',
+          recipientIds: [bobJoin.participantId],
+          text: 'Top secret',
+        },
+        r,
+      ),
+    );
+    expect(privRes.ok).toBe(true);
+    await bobGotPrivate;
+
+    // Wait briefly and inspect Carol's latest state + public HTTP GET
+    await new Promise((r) => setTimeout(r, 80));
+    expect(carolLeaked).toBe(false);
+
+    const carolState = app.incidents.snapshotForViewer(shareToken, carolJoin.participantId)!;
+    expect(carolState.messages.some((m) => m.text === 'Top secret')).toBe(false);
+    expect(carolState.events.some((e) => e.chatMessage?.text === 'Top secret')).toBe(false);
+
+    const publicInfo = (await request(app.app).get(`/api/incidents/${shareToken}`)).body.incident as IncidentInfo;
+    expect(publicInfo.messages.some((m) => m.text === 'All hands')).toBe(true);
+    expect(publicInfo.messages.some((m) => m.text === 'Top secret')).toBe(false);
+    expect(publicInfo.events.some((e) => e.chatMessage?.text === 'Top secret')).toBe(false);
+    // No duplicate broadcast message from retry
+    expect(publicInfo.messages.filter((m) => m.text === 'All hands')).toHaveLength(1);
+
+    // Late joiner sees earlier broadcast message, NOT earlier private message
+    const daveJoin = (
+      await request(app.app)
+        .post(`/api/incidents/${shareToken}/join`)
+        .send({ name: 'Dave', clientKey: 'msg-dave' })
+    ).body as JoinIncidentResponse;
+    expect(daveJoin.incident.messages.some((m) => m.text === 'All hands')).toBe(true);
+    expect(daveJoin.incident.messages.some((m) => m.text === 'Top secret')).toBe(false);
+
+    alice.close();
+    bob.close();
+    carol.close();
   });
 });

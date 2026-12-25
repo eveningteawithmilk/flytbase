@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import * as Cesium from 'cesium';
 import 'cesium/Build/Cesium/Widgets/widgets.css';
 import { formatLocationAge } from '@cockpit/protocol';
-import type { FreshnessState, LocationDisplayState } from '@cockpit/protocol';
+import type { FreshnessState, IncidentAnnotation, LatLng, LocationDisplayState } from '@cockpit/protocol';
 import { config, type MapTiles } from '../config';
 
 export interface IncidentMapMarker {
@@ -28,6 +28,7 @@ declare global {
   interface Window {
     __INCIDENT_MAP_DEBUG__?: () => IncidentMapMarker[];
     __INCIDENT_MAP_DRONES_DEBUG__?: () => IncidentMapDrone[];
+    __INCIDENT_MAP_ANNOTATIONS_DEBUG__?: () => IncidentAnnotation[];
   }
 }
 
@@ -47,6 +48,9 @@ const DRONE_COLORS: Record<FreshnessState, string> = {
   disconnected: '#f8473a',
   unavailable: '#8a8a93',
 };
+
+const PIN_COLOR = '#e066ff';
+const AREA_COLOR = '#f59e0b';
 
 function createImageryProvider(kind: MapTiles): Cesium.UrlTemplateImageryProvider {
   if (kind === 'osm') {
@@ -117,27 +121,42 @@ function fitCameraToPoints(
 export function IncidentMap({
   markers,
   drones = [],
+  annotations = [],
+  draftPoints = [],
+  interactive = false,
+  onMapClick,
 }: {
   markers: IncidentMapMarker[];
   drones?: IncidentMapDrone[];
+  annotations?: IncidentAnnotation[];
+  draftPoints?: LatLng[];
+  interactive?: boolean;
+  onMapClick?: (pt: LatLng) => void;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const viewerRef = useRef<Cesium.Viewer | null>(null);
   const entitiesRef = useRef<Map<string, Cesium.Entity>>(new Map());
   const markersRef = useRef<IncidentMapMarker[]>(markers);
   const dronesRef = useRef<IncidentMapDrone[]>(drones);
+  const annotationsRef = useRef<IncidentAnnotation[]>(annotations);
+  const onMapClickRef = useRef(onMapClick);
   const fittedIdsKeyRef = useRef<string>('');
   const [mapError, setMapError] = useState<string | null>(null);
 
   markersRef.current = markers;
   dronesRef.current = drones;
+  annotationsRef.current = annotations;
+  onMapClickRef.current = onMapClick;
 
   useEffect(() => {
     window.__INCIDENT_MAP_DEBUG__ = () => markersRef.current.map((m) => ({ ...m }));
     window.__INCIDENT_MAP_DRONES_DEBUG__ = () => dronesRef.current.map((d) => ({ ...d }));
+    window.__INCIDENT_MAP_ANNOTATIONS_DEBUG__ = () =>
+      annotationsRef.current.map((a) => ({ ...a, points: a.points.map((p) => ({ ...p })) }));
     return () => {
       delete window.__INCIDENT_MAP_DEBUG__;
       delete window.__INCIDENT_MAP_DRONES_DEBUG__;
+      delete window.__INCIDENT_MAP_ANNOTATIONS_DEBUG__;
     };
   }, []);
 
@@ -201,11 +220,24 @@ export function IncidentMap({
       setMapError(`Map render error: ${(err as Error)?.message ?? String(err)}`);
     });
 
+    const handler = new Cesium.ScreenSpaceEventHandler(viewer.scene.canvas);
+    handler.setInputAction((movement: { position: Cesium.Cartesian2 }) => {
+      if (!onMapClickRef.current) return;
+      const cartesian = viewer.camera.pickEllipsoid(movement.position, viewer.scene.globe.ellipsoid);
+      if (!cartesian) return;
+      const carto = Cesium.Cartographic.fromCartesian(cartesian);
+      onMapClickRef.current({
+        latitude: Number(Cesium.Math.toDegrees(carto.latitude).toFixed(6)),
+        longitude: Number(Cesium.Math.toDegrees(carto.longitude).toFixed(6)),
+      });
+    }, Cesium.ScreenSpaceEventType.LEFT_CLICK);
+
     viewerRef.current = viewer;
     viewer.resize();
     viewer.scene.requestRender();
 
     return () => {
+      handler.destroy();
       removeTileError();
       removeRenderError();
       entitiesRef.current.clear();
@@ -221,7 +253,7 @@ export function IncidentMap({
     const map = entitiesRef.current;
     const seen = new Set<string>();
 
-    const upsert = (
+    const upsertPoint = (
       key: string,
       lat: number,
       lng: number,
@@ -269,7 +301,7 @@ export function IncidentMap({
     };
 
     for (const m of markers) {
-      upsert(
+      upsertPoint(
         `participant-${m.participantId}`,
         m.latitude,
         m.longitude,
@@ -282,7 +314,7 @@ export function IncidentMap({
     }
 
     for (const d of drones) {
-      upsert(
+      upsertPoint(
         `drone-${d.droneId}`,
         d.latitude,
         d.longitude,
@@ -294,6 +326,54 @@ export function IncidentMap({
       );
     }
 
+    for (const a of annotations) {
+      if (a.removed || a.points.length === 0) continue;
+      if (a.kind === 'pin') {
+        const pt = a.points[0];
+        upsertPoint(`ann-pin-${a.id}`, pt.latitude, pt.longitude, PIN_COLOR, 1, 13, `${a.label} (v${a.version})`, '#ffffff');
+      } else if (a.points.length >= 3) {
+        const polyKey = `ann-area-${a.id}`;
+        seen.add(polyKey);
+        const positions = Cesium.Cartesian3.fromDegreesArray(
+          a.points.flatMap((p) => [p.longitude, p.latitude]),
+        );
+        const color = Cesium.Color.fromCssColorString(AREA_COLOR);
+        const avgLat = a.points.reduce((s, p) => s + p.latitude, 0) / a.points.length;
+        const avgLng = a.points.reduce((s, p) => s + p.longitude, 0) / a.points.length;
+        const existing = map.get(polyKey);
+        if (existing) {
+          existing.position = new Cesium.ConstantPositionProperty(Cesium.Cartesian3.fromDegrees(avgLng, avgLat, 0));
+          if (existing.polygon) existing.polygon.hierarchy = new Cesium.ConstantProperty(new Cesium.PolygonHierarchy(positions));
+          if (existing.label) existing.label.text = new Cesium.ConstantProperty(`${a.label} (v${a.version})`);
+        } else {
+          const entity = viewer.entities.add({
+            id: polyKey,
+            position: Cesium.Cartesian3.fromDegrees(avgLng, avgLat, 0),
+            polygon: {
+              hierarchy: new Cesium.PolygonHierarchy(positions),
+              material: color.withAlpha(0.25),
+              outline: true,
+              outlineColor: color,
+              outlineWidth: 2,
+            },
+            label: {
+              text: `${a.label} (v${a.version})`,
+              font: '600 12px Inter, system-ui, sans-serif',
+              fillColor: color,
+              showBackground: true,
+              backgroundColor: Cesium.Color.fromCssColorString('#111113').withAlpha(0.85),
+              disableDepthTestDistance: Number.POSITIVE_INFINITY,
+            },
+          });
+          map.set(polyKey, entity);
+        }
+      }
+    }
+
+    draftPoints.forEach((pt, idx) => {
+      upsertPoint(`draft-${idx}`, pt.latitude, pt.longitude, '#ffffff', 0.9, 8, `Pt ${idx + 1}`, '#f59e0b');
+    });
+
     for (const [id, entity] of map.entries()) {
       if (!seen.has(id)) {
         viewer.entities.remove(entity);
@@ -301,29 +381,40 @@ export function IncidentMap({
       }
     }
 
+    const allPoints = [
+      ...markers,
+      ...drones,
+      ...annotations.flatMap((a) => (a.removed ? [] : a.points)),
+    ];
     const idsKey = [
       ...markers.map((m) => `p:${m.participantId}`),
       ...drones.map((d) => `d:${d.droneId}`),
+      ...annotations.map((a) => `a:${a.id}`),
     ]
       .sort()
       .join(',');
     if (idsKey && idsKey !== fittedIdsKeyRef.current) {
       fittedIdsKeyRef.current = idsKey;
-      fitCameraToPoints(viewer, [...markers, ...drones]);
+      fitCameraToPoints(viewer, allPoints);
     } else {
       viewer.scene.requestRender();
     }
-  }, [markers, drones]);
+  }, [markers, drones, annotations, draftPoints]);
 
   const handleFitAll = useCallback(() => {
     const viewer = viewerRef.current;
-    if (viewer) fitCameraToPoints(viewer, [...markersRef.current, ...dronesRef.current]);
+    if (!viewer) return;
+    fitCameraToPoints(viewer, [
+      ...markersRef.current,
+      ...dronesRef.current,
+      ...annotationsRef.current.flatMap((a) => (a.removed ? [] : a.points)),
+    ]);
   }, []);
 
-  const hasPoints = markers.length > 0 || drones.length > 0;
+  const hasPoints = markers.length > 0 || drones.length > 0 || annotations.length > 0;
 
   return (
-    <div className="incident-map-wrap">
+    <div className={`incident-map-wrap ${interactive ? 'incident-map-interactive' : ''}`}>
       <div ref={containerRef} className="incident-map-canvas" />
       {mapError && <div className="incident-map-error">{mapError}</div>}
       {!mapError && !hasPoints && (
@@ -358,6 +449,18 @@ export function IncidentMap({
             data-state={d.state}
             data-flight-status={d.flightStatus}
             data-age-ms={String(Math.round(d.ageMs))}
+          />
+        ))}
+      </div>
+      <div className="sr-only" data-testid="incident-map-annotations" aria-hidden="true">
+        {annotations.map((a) => (
+          <div
+            key={a.id}
+            data-testid={`map-annotation-${a.id}`}
+            data-kind={a.kind}
+            data-label={a.label}
+            data-version={String(a.version)}
+            data-points={JSON.stringify(a.points)}
           />
         ))}
       </div>

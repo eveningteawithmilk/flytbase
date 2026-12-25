@@ -29,6 +29,12 @@ function statusForError(reason: IncidentError): { status: number; message: strin
       return { status: 403, message: 'participant has left' };
     case 'invalid_location':
       return { status: 400, message: 'invalid location' };
+    case 'invalid_annotation':
+      return { status: 400, message: 'invalid annotation' };
+    case 'invalid_message':
+      return { status: 400, message: 'invalid message' };
+    case 'photo_too_large':
+      return { status: 413, message: 'photo too large' };
   }
 }
 

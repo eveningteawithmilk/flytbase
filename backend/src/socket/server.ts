@@ -1,6 +1,14 @@
 import type { Server as HttpServer } from 'node:http';
 import { Server } from 'socket.io';
-import { CLIENT_EVENTS, INCIDENT_EVENTS, SIM_EVENTS, isLowBattery, movedMeaningfully, parseTopic } from '@cockpit/protocol';
+import {
+  CLIENT_EVENTS,
+  INCIDENT_EVENTS,
+  MESSAGE_LIMITS,
+  SIM_EVENTS,
+  isLowBattery,
+  movedMeaningfully,
+  parseTopic,
+} from '@cockpit/protocol';
 import type {
   AlertPayload,
   BatteryPayload,
@@ -9,6 +17,7 @@ import type {
   FlightStatusPayload,
   GlobalPositionPayload,
   IncidentInfo,
+  IncidentMessage,
   IncidentTelemetryMessage,
   LocationUnavailablePayload,
   LocationUpdatePayload,
@@ -44,9 +53,16 @@ function incidentRoom(shareToken: string): string {
   return `incident:${shareToken}`;
 }
 
+function participantRoom(shareToken: string, participantId: string): string {
+  return `incident:${shareToken}:p:${participantId}`;
+}
+
 export function attachSocket(httpServer: HttpServer, deps: SocketDeps): SocketHub {
   const origin = deps.corsOrigin.includes('*') ? '*' : deps.corsOrigin;
-  const io = new Server(httpServer, { cors: { origin } });
+  const io = new Server(httpServer, {
+    cors: { origin },
+    maxHttpBufferSize: MESSAGE_LIMITS.SOCKET_MAX_HTTP_BUFFER_BYTES,
+  });
   const incidentNs = io.of('/incident');
 
   const faults = () => deps.faults?.();
@@ -54,9 +70,26 @@ export function attachSocket(httpServer: HttpServer, deps: SocketDeps): SocketHu
   const lastDronePosition = new Map<string, { latitude: number; longitude: number }>();
   const lowBatteryWarned = new Set<string>();
 
+  const emitIncidentSnapshot = (shareToken: string) => {
+    for (const pid of deps.incidents.getParticipantIds(shareToken)) {
+      const view = deps.incidents.snapshotForViewer(shareToken, pid);
+      if (view) incidentNs.to(participantRoom(shareToken, pid)).emit(INCIDENT_EVENTS.STATE, view);
+    }
+  };
+
   const emitIncidentUpdates = (updates: Array<{ shareToken: string; incident: IncidentInfo }>) => {
     for (const u of updates) {
-      incidentNs.to(incidentRoom(u.shareToken)).emit(INCIDENT_EVENTS.STATE, u.incident);
+      emitIncidentSnapshot(u.shareToken);
+    }
+  };
+
+  const emitToAudience = (shareToken: string, audience: string[] | null, event: string, payload: unknown) => {
+    if (audience === null) {
+      incidentNs.to(incidentRoom(shareToken)).emit(event, payload);
+      return;
+    }
+    for (const pid of audience) {
+      incidentNs.to(participantRoom(shareToken, pid)).emit(event, payload);
     }
   };
 
@@ -196,11 +229,13 @@ export function attachSocket(httpServer: HttpServer, deps: SocketDeps): SocketHu
     const participantId = socket.data.participantId as string;
     const room = incidentRoom(shareToken);
     socket.join(room);
+    socket.join(participantRoom(shareToken, participantId));
 
     if (socket.data.changed) {
-      incidentNs.to(room).emit(INCIDENT_EVENTS.STATE, socket.data.initialIncident);
+      emitIncidentSnapshot(shareToken);
     } else {
-      socket.emit(INCIDENT_EVENTS.STATE, socket.data.initialIncident);
+      const view = deps.incidents.snapshotForViewer(shareToken, participantId);
+      socket.emit(INCIDENT_EVENTS.STATE, view ?? socket.data.initialIncident);
     }
 
     socket.on(INCIDENT_EVENTS.SUBSCRIBE, ({ topic }: { topic: string }) => {
@@ -239,7 +274,7 @@ export function attachSocket(httpServer: HttpServer, deps: SocketDeps): SocketHu
           return;
         }
         if (res.changed) {
-          incidentNs.to(room).emit(INCIDENT_EVENTS.STATE, res.incident);
+          emitIncidentSnapshot(shareToken);
         }
         ack?.({ ok: true });
       },
@@ -258,7 +293,88 @@ export function attachSocket(httpServer: HttpServer, deps: SocketDeps): SocketHu
           return;
         }
         if (res.changed) {
-          incidentNs.to(room).emit(INCIDENT_EVENTS.STATE, res.incident);
+          emitIncidentSnapshot(shareToken);
+        }
+        ack?.({ ok: true });
+      },
+    );
+
+    socket.on(
+      INCIDENT_EVENTS.ANNOTATION_UPSERT,
+      (
+        payload: { id?: unknown; kind?: unknown; label?: unknown; points?: unknown },
+        ack?: (res: { ok: boolean; error?: string; annotation?: unknown }) => void,
+      ) => {
+        const res = deps.incidents.upsertAnnotation(shareToken, participantId, payload ?? {});
+        if (!res.ok) {
+          ack?.({ ok: false, error: res.reason });
+          return;
+        }
+        emitIncidentSnapshot(shareToken);
+        ack?.({ ok: true, annotation: res.annotation });
+      },
+    );
+
+    socket.on(
+      INCIDENT_EVENTS.ANNOTATION_REMOVE,
+      (payload: { id?: unknown }, ack?: (res: { ok: boolean; error?: string }) => void) => {
+        const id = typeof payload?.id === 'string' ? payload.id : '';
+        const res = deps.incidents.removeAnnotation(shareToken, participantId, id);
+        if (!res.ok) {
+          ack?.({ ok: false, error: res.reason });
+          return;
+        }
+        emitIncidentSnapshot(shareToken);
+        ack?.({ ok: true });
+      },
+    );
+
+    socket.on(
+      INCIDENT_EVENTS.MESSAGE_SEND,
+      (
+        payload: { clientMessageId?: unknown; recipientIds?: unknown; text?: unknown; photoDataUrl?: unknown },
+        ack?: (res: { ok: boolean; error?: string; message?: IncidentMessage }) => void,
+      ) => {
+        const res = deps.incidents.sendMessage(shareToken, participantId, payload ?? {});
+        if (!res.ok) {
+          ack?.({ ok: false, error: res.reason });
+          return;
+        }
+        if (res.created) {
+          emitToAudience(shareToken, res.audience, INCIDENT_EVENTS.MESSAGE_NEW, res.message);
+          emitIncidentSnapshot(shareToken);
+        }
+        ack?.({ ok: true, message: res.message });
+      },
+    );
+
+    socket.on(
+      INCIDENT_EVENTS.MESSAGE_DELIVERED,
+      (payload: { messageId?: unknown }, ack?: (res: { ok: boolean; error?: string }) => void) => {
+        const messageId = typeof payload?.messageId === 'string' ? payload.messageId : '';
+        const res = deps.incidents.markMessageReceipt(shareToken, participantId, messageId, 'delivered');
+        if (!res.ok) {
+          ack?.({ ok: false, error: res.reason });
+          return;
+        }
+        if (res.changed) {
+          emitToAudience(shareToken, res.audience, INCIDENT_EVENTS.MESSAGE_RECEIPT, res.message);
+        }
+        ack?.({ ok: true });
+      },
+    );
+
+    socket.on(
+      INCIDENT_EVENTS.MESSAGE_SEEN,
+      (payload: { messageId?: unknown }, ack?: (res: { ok: boolean; error?: string }) => void) => {
+        const messageId = typeof payload?.messageId === 'string' ? payload.messageId : '';
+        const res = deps.incidents.markMessageReceipt(shareToken, participantId, messageId, 'seen');
+        if (!res.ok) {
+          ack?.({ ok: false, error: res.reason });
+          return;
+        }
+        if (res.changed) {
+          emitToAudience(shareToken, res.audience, INCIDENT_EVENTS.MESSAGE_RECEIPT, res.message);
         }
         ack?.({ ok: true });
       },
@@ -266,7 +382,7 @@ export function attachSocket(httpServer: HttpServer, deps: SocketDeps): SocketHu
 
     socket.on('disconnect', () => {
       const updated = deps.incidents.onSocketDisconnect(shareToken, participantId, socket.id);
-      if (updated) incidentNs.to(room).emit(INCIDENT_EVENTS.STATE, updated);
+      if (updated) emitIncidentSnapshot(shareToken);
     });
   });
 
@@ -294,8 +410,8 @@ export function attachSocket(httpServer: HttpServer, deps: SocketDeps): SocketHu
     publish,
     kickClients: () => io.of('/').disconnectSockets(true),
     kickSimulator: () => sim.disconnectSockets(true),
-    emitIncidentState: (shareToken, incident) => {
-      incidentNs.to(incidentRoom(shareToken)).emit(INCIDENT_EVENTS.STATE, incident);
+    emitIncidentState: (shareToken, _incident) => {
+      emitIncidentSnapshot(shareToken);
     },
     disconnectIncidentSockets: (socketIds) => {
       for (const id of socketIds) {
@@ -304,7 +420,7 @@ export function attachSocket(httpServer: HttpServer, deps: SocketDeps): SocketHu
     },
     endIncident: (shareToken, incident) => {
       const room = incidentRoom(shareToken);
-      incidentNs.to(room).emit(INCIDENT_EVENTS.STATE, incident);
+      emitIncidentSnapshot(shareToken);
       incidentNs.to(room).emit(INCIDENT_EVENTS.ENDED, { shareToken, endedAt: incident.endedAt });
       incidentNs.in(room).disconnectSockets(true);
     },
